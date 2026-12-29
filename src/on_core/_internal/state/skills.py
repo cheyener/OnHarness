@@ -351,23 +351,49 @@ def default_skills_dir() -> Path:
     return _persistence.skills_dir()
 
 
+def _safe_project_skills_root(workspace: Path) -> Path | None:
+    """Return resolved project skills root only when no component is a symlink."""
+    try:
+        resolved_workspace = Path(workspace).expanduser().resolve()
+    except OSError:
+        return None
+    current = resolved_workspace
+    for part in PROJECT_SKILLS_PATH.parts:
+        current = current / part
+        try:
+            if current.is_symlink():
+                return None
+        except OSError:
+            return None
+    try:
+        project_root = current.resolve()
+    except OSError:
+        return None
+    if not project_root.is_relative_to(resolved_workspace):
+        return None
+    return project_root
+
+
 def skill_roots(
     workspace: Path | None,
     user_skills_dir: Path | None | object = DEFAULT_USER_SKILLS_DIR,
 ) -> list[tuple[Path, str]]:
     roots: list[tuple[Path, str]] = []
+    raw_user: Path | None = None
     if user_skills_dir is DEFAULT_USER_SKILLS_DIR:
-        roots.append((default_skills_dir().expanduser(), SKILL_SCOPE_USER))
+        raw_user = default_skills_dir().expanduser()
     elif isinstance(user_skills_dir, (Path, str)):
-        roots.append((Path(user_skills_dir).expanduser(), SKILL_SCOPE_USER))
+        raw_user = Path(user_skills_dir).expanduser()
+    if raw_user is not None:
+        try:
+            if not raw_user.is_symlink():
+                roots.append((raw_user, SKILL_SCOPE_USER))
+        except OSError:
+            pass
     if workspace is None:
         return roots
-    workspace = Path(workspace).expanduser().resolve()
-    try:
-        project_root = (workspace / PROJECT_SKILLS_PATH).resolve()
-    except OSError:
-        return roots
-    if project_root.is_relative_to(workspace):
+    project_root = _safe_project_skills_root(workspace)
+    if project_root is not None:
         roots.append((project_root, SKILL_SCOPE_PROJECT))
     return roots
 
@@ -533,10 +559,13 @@ def entries(
                 continue
             skill_md_path = entry / SKILL_FILENAME
             try:
-                skill_md_path = skill_md_path.resolve()
-                if not skill_md_path.is_relative_to(root) or not skill_md_path.is_file():
+                resolved_entry = entry.resolve()
+                if not resolved_entry.is_relative_to(root):
                     continue
-                text = skill_md_path.read_text(encoding="utf-8")
+                resolved_md = _validated_skill_file(entry, resolved_entry)
+                if resolved_md is None:
+                    continue
+                text = _read_bounded_utf8(resolved_md, SKILL_FILE_MAX_BYTES)
                 meta = parse_skill_meta(text, entry, scope)
                 skill = SkillInternal(meta.name, meta.description, meta.scope)
             except (OSError, UnicodeError, ValueError) as exc:
@@ -577,10 +606,13 @@ def load_skill(
         if skill_directory.is_symlink() or not skill_directory.is_dir():
             continue
         try:
-            skill_file = (skill_directory / SKILL_FILENAME).resolve()
-            if not skill_file.is_relative_to(root) or not skill_file.is_file():
+            resolved_dir = skill_directory.resolve()
+            if not resolved_dir.is_relative_to(root):
                 continue
-            text = skill_file.read_text(encoding="utf-8")
+            skill_file = _validated_skill_file(skill_directory, resolved_dir)
+            if skill_file is None:
+                continue
+            text = _read_bounded_utf8(skill_file, SKILL_FILE_MAX_BYTES)
             body, body_line = skill_body_from_markdown(text, skill_directory)
         except (OSError, UnicodeError, ValueError) as exc:
             errors.append(exc)
@@ -666,17 +698,15 @@ def save_skill(
 
 
 def _validated_skill_file(skill_dir: Path, resolved_skill_dir: Path) -> Path | None:
-    """Return resolved ``SKILL.md`` inside ``resolved_skill_dir``, or ``None`` if invalid.
+    """Return resolved ``SKILL.md`` inside ``resolved_skill_dir``, or ``None`` if absent.
 
-    Raises ``ValueError`` when ``SKILL.md`` itself is a symlink.
+    Raises ``ValueError`` when ``SKILL.md`` itself is a symlink, and propagates
+    ``OSError`` from ``resolve()`` so discovery/load callers can log it.
     """
     skill_file = skill_dir / SKILL_FILENAME
     if skill_file.is_symlink():
         raise ValueError("SKILL.md must not be a symlink")
-    try:
-        resolved_file = skill_file.resolve()
-    except OSError:
-        return None
+    resolved_file = skill_file.resolve()
     if not resolved_file.is_relative_to(resolved_skill_dir) or not resolved_file.is_file():
         return None
     return resolved_file
@@ -727,7 +757,10 @@ def delete_skill(
         or not resolved_target.is_relative_to(resolved_root)
     ):
         raise ValueError(f"unknown skill '{normalized_name}'")
-    resolved_skill_file = _validated_skill_file(target, resolved_target)
+    try:
+        resolved_skill_file = _validated_skill_file(target, resolved_target)
+    except OSError as exc:
+        raise ValueError(f"unknown skill '{normalized_name}'") from exc
     if resolved_skill_file is None:
         raise ValueError(f"unknown skill '{normalized_name}'")
     description = ""
@@ -754,11 +787,16 @@ def _skill_root_for(
     if scope == SKILL_SCOPE_USER:
         if resolved_dir is None:
             raise RuntimeError("User skills directory is not configured")
-        return resolved_dir.expanduser()
+        user_root = resolved_dir.expanduser()
+        if user_root.is_symlink():
+            raise ValueError("user skills directory must not be a symlink")
+        return user_root
     workspace_path = _normalize_workspace(workspace)
     if workspace_path is None:
         raise ValueError("workspace is required for project skills")
-    for root, root_scope in skill_roots(workspace_path, resolved_dir):
-        if root_scope == SKILL_SCOPE_PROJECT:
-            return root
-    raise ValueError("project skills directory must stay inside the workspace")
+    project_root = _safe_project_skills_root(workspace_path)
+    if project_root is not None:
+        return project_root
+    raise ValueError(
+        "project skills directory must stay inside the workspace and must not contain symlinks"
+    )
