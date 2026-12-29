@@ -142,3 +142,75 @@ async def test_drain_retired_clients_closes_all_and_ignores_close_errors() -> No
     _llm._retire_sdk_client(BadClient())
     await _llm.drain_retired_clients()
     assert set(closed) == {"good", "bad"}
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (-5, 0),
+        (-5.0, 0),
+        ("-5", 0),
+        (0, 0),
+        (0.0, 0),
+        ("0", 0),
+        (5, 5),
+        (5.0, 5),
+        ("5", 5),
+        (True, 0),
+        (False, 0),
+        (None, 0),
+        ("unknown", 0),
+        (float("inf"), 0),
+        (float("nan"), 0),
+        (10**50, 10**50),
+    ],
+)
+def test_provider_token_count_is_a_non_negative_integer(value, expected) -> None:
+    count = _llm._token_count(value)
+    assert count == expected
+    assert type(count) is int
+
+
+@pytest.mark.parametrize("negative_field", ["prompt_tokens", "completion_tokens", "cached_tokens"])
+async def test_consumed_negative_usage_preserves_session_archive(negative_field, tmp_path) -> None:
+    from on_core._internal.input.messages import new_messages, record_usage
+    from on_core._internal.loop.session_models import SessionArchive, decode_archive, encode_archive
+
+    state = new_messages("system", 1000, 80)
+    record_usage(state, {"prompt_tokens": 20, "completion_tokens": 3, "cached_tokens": 2})
+    raw = {"prompt_tokens": 5, "completion_tokens": 3, "cached_tokens": 1}
+    raw[negative_field] = -5
+    wire_usage = SimpleNamespace(
+        prompt_tokens=raw["prompt_tokens"],
+        completion_tokens=raw["completion_tokens"],
+        prompt_tokens_details=SimpleNamespace(cached_tokens=raw["cached_tokens"]),
+    )
+    _, measured, _ = await _llm._consume_stream(
+        _aiter([_chunk(no_choices=True, usage=wire_usage)])
+    )
+    record_usage(state, measured)
+    archive = SessionArchive(
+        session_id="a" * 32,
+        workspace=tmp_path,
+        agent="plan",
+        messages=tuple(state.messages),
+        usage={
+            "last_prompt_tokens": state.last_prompt_tokens,
+            "last_completion_tokens": state.last_completion_tokens,
+            "last_usage_available": state.last_usage_available,
+            "total_cached_tokens": state.total_cached_tokens,
+            "total_cache_prompt_tokens": state.total_cache_prompt_tokens,
+        },
+    )
+    restored = decode_archive(encode_archive(archive))
+    assert restored.usage["last_prompt_tokens"] == max(0, raw["prompt_tokens"])
+    assert restored.usage["last_completion_tokens"] == max(0, raw["completion_tokens"])
+    assert restored.usage["total_cached_tokens"] == 2 + max(0, raw["cached_tokens"])
+    assert restored.usage["total_cache_prompt_tokens"] == 20 + max(0, raw["prompt_tokens"])
+    assert restored.usage["last_usage_available"] is True
+
+
+async def test_negative_deepseek_cache_count_is_clamped() -> None:
+    raw = SimpleNamespace(prompt_tokens=5, completion_tokens=3, prompt_cache_hit_tokens=-1)
+    _, usage, _ = await _llm._consume_stream(_aiter([_chunk(no_choices=True, usage=raw)]))
+    assert usage == {"prompt_tokens": 5, "completion_tokens": 3, "cached_tokens": 0}
