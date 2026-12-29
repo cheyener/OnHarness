@@ -75,12 +75,12 @@ _UNSUPPORTED_PARAM_MARKERS = (
 
 
 def _token_count(value: object) -> int:
-    """Coerce a provider-reported token count; unknown shapes count as zero."""
+    """Coerce a provider token count to a non-negative int; unknown shapes are zero."""
     if isinstance(value, bool):
         return 0
     if isinstance(value, (int, float, str)):
         try:
-            return int(value)
+            return max(0, int(value))
         except (TypeError, ValueError, OverflowError):
             # OverflowError covers non-finite floats such as inf.
             return 0
