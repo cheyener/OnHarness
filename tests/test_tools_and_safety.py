@@ -497,6 +497,292 @@ def test_grep_and_write_do_not_block_on_fifo_or_non_regular_files(tmp_path: Path
     write_file(str(regular_link), "updated\n")
     assert regular.read_text(encoding="utf-8") == "updated\n"
 
+    # edit also rejects FIFOs without blocking.
+    with pytest.raises(ValueError, match="not a regular file"):
+        edit_file(str(fifo), "a", "b")
+    with pytest.raises(ValueError, match="not a regular file"):
+        edit_file(str(fifo), "a", "b", workspace=tmp_path)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX symlink / dir_fd semantics")
+async def test_write_and_edit_block_symlink_escape_and_toctou_swaps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #157: write/edit confine opens with dir_fd + O_NOFOLLOW inside workspace."""
+    from on_core._internal.actions.tools.files import _confined as confined_mod
+    from on_core._internal.actions.tools.files import edit as edit_mod
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "secret.txt"
+    secret.write_text("SAFE\n", encoding="utf-8")
+
+    # 1. Direct outside paths and symlinks pointing outside workspace are rejected.
+    with pytest.raises(PermissionError, match="outside workspace"):
+        write_file(str(secret), "PWNED\n", workspace=ws)
+    with pytest.raises(PermissionError, match="outside workspace"):
+        edit_file(str(secret), "SAFE", "PWNED", workspace=ws)
+
+    leaf_escape = ws / "leaf_escape.txt"
+    leaf_escape.symlink_to(secret)
+    with pytest.raises(PermissionError, match="outside workspace"):
+        write_file(str(leaf_escape), "PWNED\n", workspace=ws)
+    with pytest.raises(PermissionError, match="outside workspace"):
+        edit_file(str(leaf_escape), "SAFE", "PWNED", workspace=ws)
+
+    broken_escape = ws / "broken_escape.txt"
+    broken_escape.symlink_to(outside / "created.txt")
+    with pytest.raises(PermissionError, match="outside workspace"):
+        write_file(str(broken_escape), "PWNED\n", workspace=ws)
+    assert not (outside / "created.txt").exists()
+
+    dir_escape = ws / "dir_escape"
+    dir_escape.symlink_to(outside)
+    with pytest.raises(PermissionError, match="outside workspace"):
+        write_file(str(dir_escape / "new.txt"), "PWNED\n", workspace=ws)
+    assert not (outside / "new.txt").exists()
+
+    # 2. Simulated leaf TOCTOU swap right after _resolve_confined_relative passes:
+    #    O_NOFOLLOW rejects the swapped symlink atomically without touching secret.
+    race_file = ws / "race.txt"
+    race_file.write_text("SAFE\n", encoding="utf-8")
+    orig_resolve = confined_mod._resolve_confined_relative
+
+    def swap_leaf_after_resolve(target: Path, workspace: Path):
+        root, rel = orig_resolve(target, workspace)
+        if target == race_file:
+            race_file.unlink()
+            race_file.symlink_to(secret)
+        return root, rel
+
+    monkeypatch.setattr(confined_mod, "_resolve_confined_relative", swap_leaf_after_resolve)
+    with pytest.raises(PermissionError, match="symlink"):
+        write_file(str(race_file), "PWNED\n", workspace=ws)
+    assert secret.read_text(encoding="utf-8") == "SAFE\n"
+
+    race_file.unlink()
+    race_file.write_text("SAFE\n", encoding="utf-8")
+    with pytest.raises(PermissionError, match="symlink"):
+        edit_file(str(race_file), "SAFE", "PWNED", workspace=ws)
+    assert secret.read_text(encoding="utf-8") == "SAFE\n"
+
+    # 3. Simulated parent-directory TOCTOU swap right after _resolve_confined_relative:
+    #    O_DIRECTORY | O_NOFOLLOW rejects the swapped directory symlink.
+    sub_dir = ws / "sub"
+    sub_dir.mkdir()
+    sub_target = sub_dir / "secret.txt"
+    sub_target.write_text("SAFE\n", encoding="utf-8")
+
+    def swap_parent_after_resolve(target: Path, workspace: Path):
+        root, rel = orig_resolve(target, workspace)
+        if target == sub_target:
+            sub_target.unlink()
+            sub_dir.rmdir()
+            sub_dir.symlink_to(outside)
+        return root, rel
+
+    monkeypatch.setattr(confined_mod, "_resolve_confined_relative", swap_parent_after_resolve)
+    with pytest.raises(PermissionError, match="symlink"):
+        write_file(str(sub_target), "PWNED\n", workspace=ws)
+    assert secret.read_text(encoding="utf-8") == "SAFE\n"
+
+    sub_dir.unlink()
+    sub_dir.mkdir()
+    sub_target.write_text("SAFE\n", encoding="utf-8")
+    with pytest.raises(PermissionError, match="symlink"):
+        edit_file(str(sub_target), "SAFE", "PWNED", workspace=ws)
+    assert secret.read_text(encoding="utf-8") == "SAFE\n"
+
+    # 4. Simulated late TOCTOU swap between EOL probe and final write open.
+    monkeypatch.setattr(confined_mod, "_resolve_confined_relative", orig_resolve)
+    late_file = ws / "late.txt"
+    late_file.write_bytes(b"a\r\nb\r\n")
+    orig_probe = edit_mod._probe_existing
+
+    def swap_after_probe(slot, *, need_eol: bool):
+        res = orig_probe(slot, need_eol=need_eol)
+        late_file.unlink()
+        late_file.symlink_to(secret)
+        return res
+
+    monkeypatch.setattr(edit_mod, "_probe_existing", swap_after_probe)
+    with pytest.raises(PermissionError, match="symlink"):
+        write_file(str(late_file), "x\ny\n", workspace=ws)
+    assert secret.read_text(encoding="utf-8") == "SAFE\n"
+    monkeypatch.setattr(edit_mod, "_probe_existing", orig_probe)
+
+    # 5. Legitimate in-workspace nested write, CRLF preservation, in-workspace symlink,
+    #    workspace-root rejection, and write-only file overwrite all work cleanly.
+    nested = ws / "nested" / "deep" / "doc.txt"
+    assert "Created" in write_file(str(nested), "one\r\ntwo\r\n", workspace=ws)
+    assert "Wrote" in write_file(str(nested), "alpha\nbeta\n", workspace=ws)
+    assert nested.read_bytes() == b"alpha\r\nbeta\r\n"
+
+    in_link = ws / "in_link.txt"
+    in_link.symlink_to(nested)
+    assert "Edited" in edit_file(str(in_link), "beta", "BETA", workspace=ws)
+    assert nested.read_bytes() == b"alpha\r\nBETA\r\n"
+
+    with pytest.raises(IsADirectoryError):
+        write_file(str(ws), "x", workspace=ws)
+    with pytest.raises(FileNotFoundError):
+        edit_file(str(ws), "a", "b", workspace=ws)
+
+    # 6. End-to-end tool dispatch passes view.workspace into WRITE_TOOL / EDIT_TOOL.
+    async with Engine() as engine:
+        session = engine.create_session(ws)
+        runtime = session._session_orchestrator
+        view = runtime.tool_view()
+        err_w = await call_tool_function(
+            runtime.tools,
+            "write",
+            {"path": str(leaf_escape), "content": "NOPE"},
+            view=view,
+            call_id="tw1",
+            outputs_dir=runtime.outputs_dir,
+        )
+        err_e = await call_tool_function(
+            runtime.tools,
+            "edit",
+            {"path": str(leaf_escape), "oldString": "SAFE", "newString": "NOPE"},
+            view=view,
+            call_id="te1",
+            outputs_dir=runtime.outputs_dir,
+        )
+        assert "PermissionError" in err_w
+        assert "PermissionError" in err_e
+        assert secret.read_text(encoding="utf-8") == "SAFE\n"
+        await session.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX symlink / dir_fd semantics")
+def test_write_and_edit_survive_live_concurrent_toctou_race_and_edge_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #157: real multi-threaded symlink swap race + edge cases on POSIX & fallback."""
+    import threading
+    import time
+    import types
+
+    from on_core._internal.actions.tools.files import _confined as confined_mod
+
+    ws = tmp_path / "proj"
+    ws.mkdir()
+    sibling = tmp_path / "proj2"
+    sibling.mkdir()
+    secret = sibling / "secret.txt"
+    secret.write_text("UNTOUCHED\n", encoding="utf-8")
+
+    # 1. Live concurrent leaf & parent symlink swap stress test (zero leaks, zero breaches).
+    before_fds = len(os.listdir("/dev/fd")) if Path("/dev/fd").is_dir() else None
+    race_target = ws / "race.txt"
+    race_target.write_text("UNTOUCHED\n", encoding="utf-8")
+    stop = threading.Event()
+
+    def swap_leaf() -> None:
+        tmp_link = ws / ".swap_link"
+        tmp_reg = ws / ".swap_reg"
+        while not stop.is_set():
+            try:
+                tmp_link.unlink(missing_ok=True)
+                tmp_link.symlink_to(secret)
+                os.replace(tmp_link, race_target)
+                tmp_reg.write_text("UNTOUCHED\n", encoding="utf-8")
+                os.replace(tmp_reg, race_target)
+            except OSError:
+                pass
+
+    worker = threading.Thread(target=swap_leaf, daemon=True)
+    worker.start()
+    try:
+        deadline = time.monotonic() + 0.35
+        while time.monotonic() < deadline:
+            try:
+                write_file(str(race_target), "UNTOUCHED\n", workspace=ws)
+            except (PermissionError, FileNotFoundError):
+                pass
+            try:
+                edit_file(str(race_target), "UNTOUCHED", "MODIFIED", workspace=ws)
+            except (PermissionError, FileNotFoundError, ValueError):
+                pass
+    finally:
+        stop.set()
+        worker.join(timeout=2.0)
+
+    assert secret.read_text(encoding="utf-8") == "UNTOUCHED\n"
+    after_fds = len(os.listdir("/dev/fd")) if Path("/dev/fd").is_dir() else None
+    if before_fds is not None and after_fds is not None:
+        assert before_fds == after_fds
+
+    # 2. Edge cases across both POSIX dir_fd mode and Windows fallback mode.
+    for use_dir_fd in (True, False):
+        monkeypatch.setattr(confined_mod, "_SUPPORTS_DIR_FD_NOFOLLOW", use_dir_fd)
+
+        # Sibling prefix collision (/proj vs /proj2) and .. traversal are blocked.
+        with pytest.raises(PermissionError, match="outside workspace"):
+            write_file(str(secret), "NO\n", workspace=ws)
+        with pytest.raises(PermissionError, match="outside workspace"):
+            write_file(str(ws / "a" / ".." / ".." / "proj2" / "secret.txt"), "NO\n", workspace=ws)
+
+        # Circular symlinks fail closed.
+        loop_a = ws / f"loop_a_{int(use_dir_fd)}"
+        loop_b = ws / f"loop_b_{int(use_dir_fd)}"
+        loop_a.symlink_to(loop_b)
+        loop_b.symlink_to(loop_a)
+        with pytest.raises(PermissionError):
+            write_file(str(loop_a), "NO\n", workspace=ws)
+
+        # Multi-chunk CRLF preservation across 64KB chunk boundary stays intact.
+        big_crlf = ws / f"big_crlf_{int(use_dir_fd)}.txt"
+        big_crlf.write_bytes(b"a" * 65535 + b"\r\n" + b"b" * 10 + b"\r\n")
+        write_file(str(big_crlf), "one\ntwo\n", workspace=ws)
+        assert big_crlf.read_bytes() == b"one\r\ntwo\r\n"
+
+        # Regular file used as parent directory and subdir as file target fail cleanly.
+        blocker = ws / f"blocker_{int(use_dir_fd)}"
+        blocker.write_text("x", encoding="utf-8")
+        with pytest.raises(NotADirectoryError):
+            write_file(str(blocker / "child.txt"), "x", workspace=ws)
+        with pytest.raises(FileNotFoundError):
+            edit_file(str(blocker / "child.txt"), "a", "b", workspace=ws)
+
+        sub = ws / f"subdir_{int(use_dir_fd)}"
+        sub.mkdir()
+        with pytest.raises(IsADirectoryError):
+            write_file(str(sub), "x", workspace=ws)
+        with pytest.raises(FileNotFoundError):
+            edit_file(str(sub), "a", "b", workspace=ws)
+
+        # Write-only existing regular file (0o200) can still be overwritten safely.
+        wo = ws / f"wo_{int(use_dir_fd)}.txt"
+        wo.write_text("old", encoding="utf-8")
+        os.chmod(wo, 0o200)
+        try:
+            write_file(str(wo), "updated\n", workspace=ws)
+            os.chmod(wo, 0o644)
+            assert wo.read_text(encoding="utf-8") == "updated\n"
+        finally:
+            os.chmod(wo, 0o644)
+
+    # 3. Simulated Windows NTFS reparse-point junction (S_ISDIR + FILE_ATTRIBUTE_REPARSE_POINT).
+    monkeypatch.setattr(confined_mod, "_SUPPORTS_DIR_FD_NOFOLLOW", False)
+    junc_dir = ws / "ntfs_junction"
+    junc_dir.mkdir()
+    orig_lstat = confined_mod.os.lstat
+
+    def fake_lstat(p):
+        st = orig_lstat(p)
+        if Path(p) == junc_dir:
+            return types.SimpleNamespace(st_mode=st.st_mode, st_file_attributes=0x0400)
+        return st
+
+    monkeypatch.setattr(confined_mod.os, "lstat", fake_lstat)
+    with pytest.raises(PermissionError, match="symlink"):
+        write_file(str(junc_dir / "x.txt"), "NO\n", workspace=ws)
+    assert secret.read_text(encoding="utf-8") == "UNTOUCHED\n"
+
 
 def test_grep_discards_matches_if_the_last_byte_is_nul(tmp_path: Path) -> None:
     target = tmp_path / "binary.dat"

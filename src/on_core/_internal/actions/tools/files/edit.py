@@ -1,4 +1,4 @@
-"""edit and write tools, sharing the line-ending preservation helpers."""
+"""edit and write tools, sharing line-ending and workspace-confined I/O helpers."""
 
 from __future__ import annotations
 
@@ -9,12 +9,16 @@ import stat
 from pathlib import Path
 
 from ....state.types import ToolCapability
-from .._base import Tool, ToolMode, absolute_path
+from .._base import SessionToolView, Tool, ToolMode, absolute_path
+from ._confined import ConfinedTarget, confined_target
 from ._line_endings import (
     compile_crlf_pattern,
-    detect_uniform_file_newline,
+    detect_uniform_fd_newline,
     detect_uniform_text_newline,
 )
+
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_BINARY = getattr(os, "O_BINARY", 0)
 
 # ---- edit -----------------------------------------------------------------
 
@@ -31,30 +35,14 @@ def _span_eol(raw_text: str, start: int, end: int) -> str:
     return "\n"
 
 
-def edit_file(
-    path: str,
+def _compute_edit(
+    raw_text: str,
     oldString: str,
     newString: str,
-    replaceAll: bool = False,
-) -> str:
-    """Exact string replacement; oldString must be unique unless replaceAll=True."""
-    if not isinstance(replaceAll, bool):
-        raise ValueError("replaceAll must be a boolean")
-    if not isinstance(oldString, str):
-        raise ValueError("oldString must be a string")
-    if not isinstance(newString, str):
-        raise ValueError("newString must be a string")
-
-    if oldString == newString:
-        raise ValueError("No changes to apply: oldString and newString are identical.")
-    if oldString == "":
-        raise ValueError("oldString must not be empty. Use write to create or overwrite a file.")
-
-    target = absolute_path(path)
-    if not target.is_file():
-        raise FileNotFoundError(f"File not found: {target}")
-    raw_text = target.read_bytes().decode("utf-8")
-
+    replaceAll: bool,
+    target: Path,
+) -> tuple[str, int]:
+    """Compute replacement text and count without touching disk."""
     # Prefer an exact match so untouched bytes (including mixed EOLs and bare
     # CRs) are never rewritten and explicit EOL edits work directly.
     exact_count = raw_text.count(oldString)
@@ -71,9 +59,7 @@ def edit_file(
             if replaceAll
             else raw_text.replace(oldString, newString, 1)
         )
-        target.write_bytes(updated.encode("utf-8"))
-        suffix = "" if replacements == 1 else "s"
-        return f"Edited {target} ({replacements} replacement{suffix})"
+        return updated, replacements
 
     # Fallback: match with only CRLF normalized to LF (bare CR stays literal),
     # splicing back untouched slices verbatim outside each matched span.
@@ -109,8 +95,60 @@ def edit_file(
     updated = "".join(parts)
     if updated == raw_text:
         raise ValueError("No changes to apply: oldString and newString are identical.")
-    target.write_bytes(updated.encode("utf-8"))
-    replacements = len(selected)
+    return updated, len(selected)
+
+
+def edit_file(
+    path: str,
+    oldString: str,
+    newString: str,
+    replaceAll: bool = False,
+    *,
+    workspace: Path | None = None,
+) -> str:
+    """Exact string replacement; oldString must be unique unless replaceAll=True."""
+    if not isinstance(replaceAll, bool):
+        raise ValueError("replaceAll must be a boolean")
+    if not isinstance(oldString, str):
+        raise ValueError("oldString must be a string")
+    if not isinstance(newString, str):
+        raise ValueError("newString must be a string")
+
+    if oldString == newString:
+        raise ValueError("No changes to apply: oldString and newString are identical.")
+    if oldString == "":
+        raise ValueError("oldString must not be empty. Use write to create or overwrite a file.")
+    if isinstance(path, str) and "\x00" in path:
+        raise ValueError("path must not contain null characters")
+
+    target = absolute_path(path)
+    # Pin parent dir inside workspace, then read and rewrite on a single regular-file fd.
+    with confined_target(target, workspace, create_parents=False) as slot:
+        # 1. Open once (O_RDWR + O_NOFOLLOW) and confirm it is a regular file.
+        fd = slot.open_fd(os.O_RDWR | _O_NONBLOCK | _O_BINARY, dir_as_not_found=True)
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode):
+                raise FileNotFoundError(f"File not found: {target}")
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Target exists and is not a regular file: {target}")
+            handle = os.fdopen(fd, "r+b")
+            fd = -1
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        # 2. Read, compute exact replacement, and rewrite in place on the same fd.
+        with handle:
+            raw_text = handle.read().decode("utf-8")
+            updated, replacements = _compute_edit(
+                raw_text, oldString, newString, replaceAll, target
+            )
+            slot.recheck()
+            handle.seek(0)
+            handle.truncate(0)
+            handle.write(updated.encode("utf-8"))
+            handle.flush()
+
     suffix = "" if replacements == 1 else "s"
     return f"Edited {target} ({replacements} replacement{suffix})"
 
@@ -120,9 +158,18 @@ async def run_edit(
     oldString: str,
     newString: str,
     replaceAll: bool = False,
+    *,
+    view: SessionToolView,
 ) -> str:
     """Tool entry: run the synchronous edit in a worker thread."""
-    return await asyncio.to_thread(edit_file, path, oldString, newString, replaceAll)
+    return await asyncio.to_thread(
+        edit_file,
+        path,
+        oldString,
+        newString,
+        replaceAll,
+        workspace=view.workspace,
+    )
 
 
 EDIT_TOOL = Tool(
@@ -154,6 +201,7 @@ EDIT_TOOL = Tool(
         "required": ["path", "oldString", "newString"],
     },
     func=run_edit,
+    needs_view=True,
     capability=ToolCapability.WRITE,
     modes=(ToolMode.SERIAL,),
     path_args=("path",),
@@ -163,22 +211,52 @@ EDIT_TOOL = Tool(
 # ---- write ----------------------------------------------------------------
 
 
-def _write_regular_bytes(target: Path, data: bytes) -> None:
+def _probe_existing(slot: ConfinedTarget, *, need_eol: bool) -> tuple[bool, str | None]:
+    """Check whether the target exists and detect uniform EOL without following symlinks."""
+    try:
+        read_fd = slot.open_fd(os.O_RDONLY | _O_NONBLOCK | _O_BINARY)
+    except FileNotFoundError:
+        return False, None
+    except OSError as exc:
+        if exc.errno not in (errno.EACCES, errno.EPERM):
+            raise
+        # Unreadable (for example, write-only): still verify it is a regular file.
+        st = slot.lstat()
+        if slot.nofollow and stat.S_ISLNK(st.st_mode):
+            raise PermissionError(
+                f"Refusing to follow symlink inside workspace: {slot.display}"
+            ) from exc
+        if stat.S_ISDIR(st.st_mode):
+            raise IsADirectoryError(f"{slot.display} is a directory") from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Target exists and is not a regular file: {slot.display}") from exc
+        return True, None
+    try:
+        st = os.fstat(read_fd)
+        if stat.S_ISDIR(st.st_mode):
+            raise IsADirectoryError(f"{slot.display} is a directory")
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Target exists and is not a regular file: {slot.display}")
+        return True, (detect_uniform_fd_newline(read_fd) if need_eol else None)
+    finally:
+        os.close(read_fd)
+
+
+def _write_regular_bytes(slot: ConfinedTarget, data: bytes) -> None:
     """Write ``data`` to a regular file without blocking on FIFOs/devices.
 
-    On POSIX, O_NONBLOCK prevents open(2) from blocking on a FIFO, and O_TRUNC
-    is deferred until fstat() confirms the descriptor is a regular file.
+    On POSIX, O_NONBLOCK prevents open(2) from blocking on a FIFO, O_NOFOLLOW
+    blocks symlink races when confined, and O_TRUNC is deferred until fstat()
+    confirms the descriptor is a regular file.
     """
-    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    fd = slot.open_fd(os.O_WRONLY | os.O_CREAT | _O_NONBLOCK | _O_BINARY, 0o666)
     try:
-        fd = os.open(target, flags, 0o666)
-    except OSError as exc:
-        if exc.errno == errno.ENXIO and not target.is_file():
-            raise ValueError(f"Target exists and is not a regular file: {target}") from exc
-        raise
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise ValueError(f"Target exists and is not a regular file: {target}")
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            raise IsADirectoryError(f"{slot.display} is a directory")
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Target exists and is not a regular file: {slot.display}")
+        slot.recheck()
         os.ftruncate(fd, 0)
         with os.fdopen(fd, "wb") as handle:
             fd = -1
@@ -188,38 +266,38 @@ def _write_regular_bytes(target: Path, data: bytes) -> None:
             os.close(fd)
 
 
-def write_file(path: str, content: str) -> str:
+def write_file(
+    path: str,
+    content: str,
+    *,
+    workspace: Path | None = None,
+) -> str:
     """Write a file (overwrite existing content, create parent directories)."""
     if not isinstance(content, str):
         raise ValueError("content must be a string")
+    if isinstance(path, str) and "\x00" in path:
+        raise ValueError("path must not contain null characters")
     target = absolute_path(path)
-    if target.is_dir():
-        raise IsADirectoryError(f"{target} is a directory")
-    existed = target.exists()
-    if existed and not target.is_file():
-        raise ValueError(f"Target exists and is not a regular file: {target}")
-    if existed and "\r" not in content:
-        # Preserve CRLF only when the existing file is strictly uniform CRLF
-        # and the caller sent pure LF content; mixed files, bare CRs, and
-        # explicit CR/CRLF input are written verbatim.
-        try:
-            eol = detect_uniform_file_newline(target)
-        except OSError:
-            # Unreadable (for example, write-only): keep the caller's content
-            # as-is instead of failing a write that does not need old bytes.
-            pass
-        else:
-            if eol == "\r\n":
-                content = content.replace("\n", "\r\n")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    _write_regular_bytes(target, content.encode("utf-8"))
+    # 1. Pin (and create) parent directories inside workspace.
+    with confined_target(target, workspace, create_parents=True) as slot:
+        # 2. Probe existing file (no symlink follow) to preserve uniform CRLF endings.
+        existed, eol = _probe_existing(slot, need_eol=("\r" not in content))
+        if existed and eol == "\r\n":
+            content = content.replace("\n", "\r\n")
+        # 3. Open for write (O_NOFOLLOW), verify regular file, truncate, and write.
+        _write_regular_bytes(slot, content.encode("utf-8"))
     action = "Wrote" if existed else "Created"
     return f"{action} file successfully: {target}"
 
 
-async def run_write(path: str, content: str) -> str:
+async def run_write(
+    path: str,
+    content: str,
+    *,
+    view: SessionToolView,
+) -> str:
     """Tool entry: run the synchronous write in a worker thread."""
-    return await asyncio.to_thread(write_file, path, content)
+    return await asyncio.to_thread(write_file, path, content, workspace=view.workspace)
 
 
 WRITE_TOOL = Tool(
@@ -240,6 +318,7 @@ WRITE_TOOL = Tool(
         "required": ["path", "content"],
     },
     func=run_write,
+    needs_view=True,
     capability=ToolCapability.WRITE,
     modes=(ToolMode.SERIAL,),
     path_args=("path",),

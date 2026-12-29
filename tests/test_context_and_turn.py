@@ -401,7 +401,7 @@ async def test_mutating_tools_stay_serial_when_emitted_together(
         )
         session = engine.create_session(ws)
         runtime = session._session_orchestrator
-        runtime.tools["write"] = replace(WRITE_TOOL, func=slow_write)
+        runtime.tools["write"] = replace(WRITE_TOOL, func=slow_write, needs_view=False)
         runtime.llm_client = fake
         await session.start()
         try:
