@@ -166,6 +166,190 @@ def test_linux_bwrap_wraps_argv_when_probe_succeeds(
     ]
 
 
+async def test_windows_kill_process_group_uses_system32_taskkill_and_falls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #160: Windows kill uses %SystemRoot%\\System32\\taskkill.exe, never bare taskkill."""
+    import asyncio
+
+    from on_core._internal.actions.tools.shell import _executor as _exec
+
+    sys_root = tmp_path / "Windows"
+    sys32 = sys_root / "System32"
+    sys32.mkdir(parents=True)
+    real_taskkill = sys32 / "taskkill.exe"
+    real_taskkill.write_bytes(b"MZ")
+
+    # Drop a decoy taskkill.exe in CWD; it must never be picked up.
+    decoy_cwd = tmp_path / "untrusted_ws"
+    decoy_cwd.mkdir()
+    (decoy_cwd / "taskkill.exe").write_bytes(b"EVIL")
+    monkeypatch.chdir(decoy_cwd)
+
+    monkeypatch.setattr(_exec.sys, "platform", "win32")
+    monkeypatch.setenv("SystemRoot", str(sys_root))
+    monkeypatch.delenv("WINDIR", raising=False)
+
+    spawned: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    class FakeKiller:
+        def __init__(self, *, timeout: bool = False) -> None:
+            self.timeout = timeout
+            self.killed = False
+
+        async def wait(self) -> int:
+            if self.timeout and not self.killed:
+                raise TimeoutError()
+            return 0
+
+        def kill(self) -> None:
+            self.killed = True
+
+    class FakeProc:
+        pid = 4321
+
+        def __init__(self) -> None:
+            self.killed = False
+
+        def kill(self) -> None:
+            self.killed = True
+
+    # 1. Valid SystemRoot resolves System32\taskkill.exe and sets cwd=System32.
+    async def fake_exec(*argv, **kwargs):
+        spawned.append((argv, kwargs))
+        return FakeKiller()
+
+    monkeypatch.setattr(_exec.asyncio, "create_subprocess_exec", fake_exec)
+    proc1 = FakeProc()
+    await _exec._kill_process_group(proc1)  # type: ignore[arg-type]
+    assert len(spawned) == 1
+    assert spawned[0][0] == (str(real_taskkill), "/F", "/T", "/PID", "4321")
+    assert spawned[0][1]["cwd"] == str(sys32)
+    assert proc1.killed is False
+
+    # 2. If taskkill times out, kills killer AND falls back to proc.kill().
+    async def slow_exec(*argv, **kwargs):
+        return FakeKiller(timeout=True)
+
+    monkeypatch.setattr(_exec.asyncio, "create_subprocess_exec", slow_exec)
+    proc2 = FakeProc()
+    await _exec._kill_process_group(proc2)  # type: ignore[arg-type]
+    assert proc2.killed is True
+
+    # 3. Relative or UNC SystemRoot is rejected; never resolves from bad_root or CWD.
+    spawned.clear()
+    monkeypatch.setattr(_exec.asyncio, "create_subprocess_exec", fake_exec)
+    for bad_root in (".", "relative\\win", r"\\attacker\share", f"{sys_root}\nEvil"):
+        assert _exec._is_trusted_windows_system_root(bad_root) is False
+        monkeypatch.setenv("SystemRoot", bad_root)
+        proc3 = FakeProc()
+        await _exec._kill_process_group(proc3)  # type: ignore[arg-type]
+        if spawned:
+            # On real Windows, falls back strictly to C:\Windows\System32\taskkill.exe.
+            exe_path = str(spawned[-1][0][0])
+            assert exe_path.lower() == r"c:\windows\system32\taskkill.exe"
+            assert str(decoy_cwd).lower() not in exe_path.lower()
+        else:
+            assert proc3.killed is True
+        spawned.clear()
+
+    # 4. Missing taskkill.exe (or directory named taskkill.exe) falls back to proc.kill()
+    #    without ever spawning bare "taskkill" or decoy binaries from CWD / PATH.
+    monkeypatch.setenv("PATH", f"{decoy_cwd}{os.pathsep}{os.environ.get('PATH', '')}")
+    real_taskkill.unlink()
+    monkeypatch.setenv("SystemRoot", str(sys_root))
+    proc4 = FakeProc()
+    await _exec._kill_process_group(proc4)  # type: ignore[arg-type]
+    assert proc4.killed is True
+    assert spawned == []
+
+    real_taskkill.mkdir()
+    proc4b = FakeProc()
+    await _exec._kill_process_group(proc4b)  # type: ignore[arg-type]
+    assert proc4b.killed is True
+    assert spawned == []
+    real_taskkill.rmdir()
+    real_taskkill.write_bytes(b"MZ")
+
+    # 5. Drive-relative ("C:Windows"), whitespace SystemRoot -> valid WINDIR fallback,
+    #    create_subprocess_exec OSError -> proc.kill(), and ProcessLookupError swallowed.
+    assert _exec._is_trusted_windows_system_root("C:Windows") is False
+    assert _exec._is_trusted_windows_system_root("C:") is False
+    monkeypatch.setenv("SystemRoot", "   ")
+    monkeypatch.setenv("WINDIR", str(sys_root))
+    assert _exec._resolve_windows_taskkill() == str(real_taskkill)
+
+    async def failing_exec(*argv, **kwargs):
+        raise OSError("spawn failed")
+
+    monkeypatch.setattr(_exec.asyncio, "create_subprocess_exec", failing_exec)
+    proc5 = FakeProc()
+    await _exec._kill_process_group(proc5)  # type: ignore[arg-type]
+    assert proc5.killed is True
+
+    class DeadProc(FakeProc):
+        def kill(self) -> None:
+            raise ProcessLookupError("already dead")
+
+    await _exec._kill_process_group(DeadProc())  # type: ignore[arg-type]
+
+    # 6. End-to-end _wait_for_process on timeout and cancellation (Stop) uses System32 taskkill.
+    spawned.clear()
+    monkeypatch.setattr(_exec.asyncio, "create_subprocess_exec", fake_exec)
+
+    class HungProc:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+            self.returncode: int | None = None
+            self.stdout = asyncio.StreamReader()
+            self.stderr = asyncio.StreamReader()
+            self._done = asyncio.Event()
+
+        def finish(self) -> None:
+            self.returncode = 1
+            self.stdout.feed_eof()
+            self.stderr.feed_eof()
+            self._done.set()
+
+        async def wait(self) -> int:
+            await self._done.wait()
+            return self.returncode if self.returncode is not None else 1
+
+        def kill(self) -> None:
+            self.finish()
+
+    hung_timeout = HungProc(7001)
+
+    async def killer_exec(*argv, **kwargs):
+        spawned.append((argv, kwargs))
+        if argv[-1] == "7001":
+            hung_timeout.finish()
+        return FakeKiller()
+
+    monkeypatch.setattr(_exec.asyncio, "create_subprocess_exec", killer_exec)
+    res = await _exec._wait_for_process(hung_timeout, timeout_s=0.05)  # type: ignore[arg-type]
+    assert res.timed_out is True
+    assert spawned[-1][0] == (str(real_taskkill), "/F", "/T", "/PID", "7001")
+    assert spawned[-1][1]["cwd"] == str(sys32)
+
+    hung_cancel = HungProc(7002)
+
+    async def killer_exec_cancel(*argv, **kwargs):
+        spawned.append((argv, kwargs))
+        if argv[-1] == "7002":
+            hung_cancel.finish()
+        return FakeKiller()
+
+    monkeypatch.setattr(_exec.asyncio, "create_subprocess_exec", killer_exec_cancel)
+    wait_task = asyncio.create_task(_exec._wait_for_process(hung_cancel, timeout_s=5.0))  # type: ignore[arg-type]
+    await asyncio.sleep(0.03)
+    wait_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await wait_task
+    assert spawned[-1][0] == (str(real_taskkill), "/F", "/T", "/PID", "7002")
+    assert spawned[-1][1]["cwd"] == str(sys32)
+
+
 def test_linux_bwrap_probe_failure_reasons(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_sandbox.sys, "platform", "linux")
 

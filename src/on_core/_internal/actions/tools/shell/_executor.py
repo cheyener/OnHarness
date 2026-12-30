@@ -104,14 +104,53 @@ def _decode_output(data: bytes) -> str:
         )
 
 
+def _is_trusted_windows_system_root(raw: str) -> bool:
+    """Return True when ``raw`` is a safe absolute root (rejecting relative/UNC/control)."""
+    if not raw or any(ch in raw for ch in ("\0", "\n", "\r")):
+        return False
+    if raw.startswith(("\\\\", "//")):
+        return False
+    is_drive = len(raw) >= 3 and raw[0].isalpha() and raw[1] == ":" and raw[2] in ("\\", "/")
+    if os.name == "nt":
+        return is_drive
+    return is_drive or raw.startswith("/")
+
+
+def _resolve_windows_taskkill() -> str | None:
+    """Resolve ``taskkill.exe`` strictly from ``%SystemRoot%\\System32``.
+
+    Never falls back to bare ``"taskkill"`` (which Windows resolves via CWD
+    and user-modifiable ``PATH`` before/alongside ``System32``).
+    """
+    system_root = ""
+    for var in ("SystemRoot", "WINDIR"):
+        raw = (os.environ.get(var) or "").strip()
+        if _is_trusted_windows_system_root(raw):
+            system_root = raw
+            break
+    if not system_root:
+        if os.name == "nt":
+            system_root = r"C:\Windows"
+        else:
+            return None
+    candidate = Path(system_root) / "System32" / "taskkill.exe"
+    try:
+        if not candidate.is_file():
+            return None
+    except OSError:
+        return None
+    return str(candidate)
+
+
 async def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
     """Kill the command's whole process group, including grandchildren.
 
     A shell command such as ``pytest`` or ``npm`` runs as a child/grandchild of
     the process started here. Killing only the direct child orphans the real
     command. On POSIX the child leads a new session, so ``killpg`` reaps the
-    tree. On Windows, ``taskkill /T`` walks the process tree and is bounded so
-    cleanup cannot stall the turn.
+    tree. On Windows, ``%SystemRoot%\\System32\\taskkill.exe /T`` walks the
+    process tree (bounded so cleanup cannot stall the turn), with ``proc.kill``
+    as a fallback if ``taskkill.exe`` is missing, fails, or times out.
 
     No early return on ``proc.returncode``: the leader may have exited while
     grandchildren still hold the pipes (post-exit drain). The group id stays
@@ -120,12 +159,17 @@ async def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
     """
     try:
         if sys.platform == "win32":
+            taskkill = _resolve_windows_taskkill()
+            if taskkill is None:
+                proc.kill()
+                return
             killer = await asyncio.create_subprocess_exec(
-                "taskkill",
+                taskkill,
                 "/F",
                 "/T",
                 "/PID",
                 str(proc.pid),
+                cwd=str(Path(taskkill).parent),
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
@@ -134,10 +178,15 @@ async def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
             except asyncio.TimeoutError:
                 killer.kill()
                 await killer.wait()
+                proc.kill()
         else:
             os.killpg(proc.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError, OSError):
-        pass
+        if sys.platform == "win32":
+            try:
+                proc.kill()
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
 
 
 @dataclass
