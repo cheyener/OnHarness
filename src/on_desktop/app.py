@@ -339,6 +339,8 @@ def App(host: DesktopHost):
                 on_open_model_picker=host.open_model_picker,
                 workspace_name=ui.workspace_name,
                 workspace_path=ui.workspace_path,
+                workspace_missing=ui.workspace_missing,
+                on_delete_session=host.delete_active_session,
                 workspaces=workspaces,
                 is_draft=ui.is_draft,
                 checklist=ui.checklist,

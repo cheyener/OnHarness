@@ -105,8 +105,9 @@ async def test_session_persistence_order_restore_dedup_and_missing_workspace(
         assert [item.metadata["title"] for item in result.sessions] == ["Second", "First (updated)"]
         missing_session = result.sessions[0].session
         assert Path(missing_session.snapshot().workspace) == ws_b.resolve()
-        assert missing_session.snapshot().agent_name == "plan"
-        assert any(id2 in w and "plan mode" in w for w in result.warnings)
+        assert missing_session.status().workspace_available is False
+        assert missing_session.status().settings_editable is False
+        assert any(id2 in w and "read-only archive" in w for w in result.warnings)
         assert any(bad_id in w for w in result.warnings)
 
         # Saving and deleting never create, overwrite, or depend on index.json.
@@ -365,17 +366,34 @@ async def test_restore_missing_workspace_clamps_to_plan_mode_and_rejects_build(
 
         assert Path(s_missing.snapshot().workspace) == proj_deleted.resolve()
         assert Path(s_missing.snapshot().workspace) != Path.home().resolve()
-        assert s_missing.snapshot().agent_name == "plan"
-        assert s_missing.snapshot().approval_mode == "plan"
-        assert any(del_id in w and "plan mode" in w for w in warnings)
-        with pytest.raises(ValueError, match="workspace is missing"):
+        assert s_missing.status().workspace_available is False
+        assert s_missing.status().settings_editable is False
+        assert any(del_id in w and "read-only archive" in w for w in warnings)
+        await s_missing.start()
+        with pytest.raises(RuntimeError, match="read-only archive"):
+            s_missing.submit("hello")
+        with pytest.raises(RuntimeError, match="read-only archive"):
+            await s_missing.compact()
+        with pytest.raises(RuntimeError, match="read-only archive"):
+            s_missing.switch_agent("plan")
+        with pytest.raises(RuntimeError, match="read-only archive"):
             s_missing.switch_agent("build")
+        with pytest.raises(RuntimeError, match="read-only archive"):
+            s_missing.set_reasoning_effort("high")
+        with pytest.raises(RuntimeError, match="read-only archive"):
+            s_missing.set_web_search_enabled(True)
 
-        # Alive project keeps its saved build mode untouched.
+        # Alive project keeps its saved build mode and immediately locks if deleted live.
         assert Path(s_ok.snapshot().workspace) == proj_alive.resolve()
         assert s_ok.snapshot().agent_name == "build"
+        assert s_ok.status().workspace_available is True
+        shutil.rmtree(proj_alive)
+        assert s_ok.status().workspace_available is False
+        with pytest.raises(RuntimeError, match="read-only archive"):
+            s_ok.switch_agent("plan")
         await s_missing.close()
         await s_ok.close()
+        engine_desktop.delete_session(del_id)
 
 
 async def test_turn_queue_and_session_bridge_isolate_unexpected_exceptions() -> None:

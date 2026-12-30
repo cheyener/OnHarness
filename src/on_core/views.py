@@ -290,6 +290,7 @@ class SessionStatusOutput:
     pending_inputs: tuple[str, ...]
     settings_editable: bool
     model_configured: bool
+    workspace_available: bool = True
 
 
 @dataclass(frozen=True, slots=True)

@@ -893,16 +893,12 @@ class Engine:
             if workspace_missing:
                 warnings.append(
                     f"Workspace for saved session {session_id} is "
-                    f"missing ({workspace}); restored in plan mode."
+                    f"missing ({workspace}); opened as read-only archive."
                 )
 
             try:
                 state = _session.decode_archive(archive)
-                state = replace(
-                    state,
-                    workspace=Path(workspace).expanduser(),
-                    agent="plan" if workspace_missing else state.agent,
-                )
+                state = replace(state, workspace=Path(workspace).expanduser())
                 runtime = self._create_session_orchestrator(state)
                 session = self._wrap(runtime)
             except Exception as exc:  # noqa: BLE001 - skip one bad archive

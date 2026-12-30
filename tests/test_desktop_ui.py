@@ -480,3 +480,26 @@ def test_workspace_confirm_dialog_renders_modify_warning_and_actions() -> None:
         on_update=lambda: None,
     )
     assert any("modify" in t for t in _texts(new_dialog.content))
+
+
+def test_archived_workspace_bar_renders_readonly_and_delete_action() -> None:
+    """PR E: missing workspace replaces composer with read-only archive bar + delete."""
+    from on_desktop.ui.composer import _ArchivedWorkspaceBar
+    from on_desktop.ui.theme import build_palette
+
+    deleted: list[bool] = []
+    bar = _ArchivedWorkspaceBar(
+        build_palette("light"),
+        content_width=760,
+        workspace_path="~/projects/gone",
+        on_delete_session=lambda: deleted.append(True),
+    )
+    all_nodes = list(_walk(bar))
+    assert not any(isinstance(node, ft.TextField) for node in all_nodes)
+    texts = _texts(bar)
+    assert any("not found" in t and "~/projects/gone" in t for t in texts)
+    assert any("read-only archive" in t for t in texts)
+    buttons = [node for node in all_nodes if isinstance(node, ft.TextButton)]
+    assert len(buttons) == 1
+    buttons[0].on_click(None)
+    assert deleted == [True]

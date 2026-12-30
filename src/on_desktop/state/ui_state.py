@@ -45,6 +45,7 @@ class SessionTab:
     busy: bool = False
     unseen: bool = False  # finished while in the background
     last_active_at: float = 0.0  # wall-clock seconds since epoch
+    workspace_missing: bool = False
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,7 @@ class ProjectItem:
     path: str
     raw_path: str = ""
     active: bool = False
+    exists: bool = True
     sessions: tuple[SessionTab, ...] = ()
 
 
@@ -93,6 +95,7 @@ class UiState:
     viewport_height: float = 0.0
     workspace_name: str = ""
     workspace_path: str = ""
+    workspace_missing: bool = False
     connection_name: str = ""
     model_name: str = ""
     context_window: int = 300_000
