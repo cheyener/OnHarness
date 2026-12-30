@@ -214,3 +214,260 @@ async def test_negative_deepseek_cache_count_is_clamped() -> None:
     raw = SimpleNamespace(prompt_tokens=5, completion_tokens=3, prompt_cache_hit_tokens=-1)
     _, usage, _ = await _llm._consume_stream(_aiter([_chunk(no_choices=True, usage=raw)]))
     assert usage == {"prompt_tokens": 5, "completion_tokens": 3, "cached_tokens": 0}
+
+
+async def test_unpaired_surrogates_sanitized_at_stream_tool_and_chat_gates(tmp_path) -> None:
+    """Issue #170: Gate 3 (2 ingress + 1 egress) keeps sessions working without patching memory."""
+    import json
+
+    from openai import AsyncOpenAI
+
+    from on_core import Engine, views
+    from on_core._internal.actions.tools._base import Tool, ToolMode
+    from on_core._internal.primitives.persistence import sanitize_utf8_text, sanitize_utf8_value
+    from on_core._internal.state.types import ToolCapability
+
+    # 1. Helper preserves valid UTF-8 (ASCII, CJK, emoji) and replaces lone surrogates with U+FFFD.
+    assert sanitize_utf8_text("hello 世界 😀") == "hello 世界 😀"
+    assert sanitize_utf8_text("bad \ud800 and \udfff end") == "bad \ufffd and \ufffd end"
+    clean_payload = {"ok": "你好", "items": [1, "x"]}
+    assert sanitize_utf8_value(clean_payload) is clean_payload
+    assert sanitize_utf8_value({"k\ud801": ["v\ud802", ("t\ud803",)]}) == {
+        "k\ufffd": ["v\ufffd", ("t\ufffd",)]
+    }
+
+    # 2. Ingress 1: _consume_stream sanitizes content, reasoning, and tool-call fields.
+    seen_content: list[str] = []
+    seen_think: list[str] = []
+    chunks = [
+        _chunk(reasoning_content="think \ud800"),
+        _chunk(content="reply \ud801 😀"),
+        SimpleNamespace(
+            usage=None,
+            choices=[
+                SimpleNamespace(
+                    finish_reason="tool_calls",
+                    delta=SimpleNamespace(
+                        content=None,
+                        reasoning_content=None,
+                        tool_calls=[
+                            SimpleNamespace(
+                                index=0,
+                                id="id\ud802",
+                                function=SimpleNamespace(
+                                    name="read\ud803",
+                                    arguments='{"path": "/tmp/\ud804"}',
+                                ),
+                            )
+                        ],
+                    ),
+                )
+            ],
+        ),
+    ]
+    msg, _, _ = await _llm._consume_stream(
+        _aiter(chunks),
+        on_content=seen_content.append,
+        on_thinking=seen_think.append,
+    )
+    assert "".join(seen_content) == "reply \ufffd 😀"
+    assert "".join(seen_think) == "think \ufffd"
+    assert msg["content"] == "reply \ufffd 😀"
+    assert msg["reasoning_content"] == "think \ufffd"
+    assert msg["tool_calls"] == [
+        {
+            "id": "id\ufffd",
+            "type": "function",
+            "function": {"name": "read\ufffd", "arguments": '{"path": "/tmp/\ufffd"}'},
+        }
+    ]
+
+    # 3. Ingress 2: process_one_tool_call sanitizes tool outputs, errors, and
+    #    oversized fallbacks for hooks, UI events, and model history alike.
+    from on_core._internal.guards.hooks import HookDispatcher
+    from on_core._internal.loop.session_bridge import make_session_bridge
+    from on_core._internal.loop.tool_dispatch import process_one_tool_call
+    from on_core._internal.state.types import ApprovalMode
+
+    async def bad_tool() -> str:
+        return "file /tmp/bad\udcff.txt"
+
+    async def boom_tool() -> str:
+        raise RuntimeError("boom \ud800")
+
+    async def huge_bad_tool() -> str:
+        return "A" * 10 + "\udcff" + "M" * 60 + "\udcff" + "B" * 10
+
+    outputs_dir = tmp_path / "outputs"
+    tools = {
+        "bad": Tool(
+            name="bad",
+            description="returns surrogate",
+            parameters={"type": "object", "properties": {}},
+            func=bad_tool,
+            capability=ToolCapability.READ,
+            modes=(ToolMode.PARALLEL,),
+        ),
+        "boom": Tool(
+            name="boom",
+            description="raises surrogate",
+            parameters={"type": "object", "properties": {}},
+            func=boom_tool,
+            capability=ToolCapability.READ,
+            modes=(ToolMode.PARALLEL,),
+        ),
+        "huge": Tool(
+            name="huge",
+            description="spills surrogate",
+            parameters={"type": "object", "properties": {}},
+            func=huge_bad_tool,
+            capability=ToolCapability.READ,
+            modes=(ToolMode.PARALLEL,),
+            max_output_chars=50,
+        ),
+    }
+    emitted: list[object] = []
+    fake_session = SimpleNamespace(
+        session_id="s1",
+        parent_id=None,
+        workspace=tmp_path,
+        outputs_dir=outputs_dir,
+        shell_rules=lambda: (),
+        web_search_enabled=True,
+        sandbox_active=True,
+        sandbox_reason="",
+        tool_view=lambda: None,
+    )
+    bridge = make_session_bridge(session_id="s1", on_event=emitted.append)
+    hooks = HookDispatcher()
+
+    def _call(cid: str, name: str) -> dict[str, object]:
+        return {"id": cid, "type": "function", "function": {"name": name, "arguments": "{}"}}
+
+    _, r_bad = await process_one_tool_call(
+        _call("c1", "bad"),
+        tools=tools,
+        session=fake_session,
+        hooks=hooks,
+        bridge=bridge,
+        approval_mode=ApprovalMode.PLAN,
+    )
+    _, r_boom = await process_one_tool_call(
+        _call("c2", "boom"),
+        tools=tools,
+        session=fake_session,
+        hooks=hooks,
+        bridge=bridge,
+        approval_mode=ApprovalMode.PLAN,
+    )
+    _, r_huge = await process_one_tool_call(
+        _call("c3", "huge"),
+        tools=tools,
+        session=fake_session,
+        hooks=hooks,
+        bridge=bridge,
+        approval_mode=ApprovalMode.PLAN,
+    )
+    assert r_bad == "file /tmp/bad\ufffd.txt"
+    assert r_boom == "Error: RuntimeError: boom \ufffd"
+    assert "output too long" in r_huge
+    assert "\udcff" not in r_huge
+    assert "\ufffd" in r_huge
+
+    # 4. Egress hard guarantee: real AsyncOpenAI request encoding never fails even when
+    #    memory, SSE stream, live history, and restored archives contain raw lone surrogates.
+    received_bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        received_bodies.append(body)
+        if len(received_bodies) == 1:
+            sse = (
+                'data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"m",'
+                '"choices":[{"index":0,"delta":{"role":"assistant",'
+                '"content":"bad \\ud800 reply"},"finish_reason":null}]}\n\n'
+                'data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"m",'
+                '"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+                "data: [DONE]\n\n"
+            )
+        else:
+            sse = (
+                'data: {"id":"c2","object":"chat.completion.chunk","created":1,"model":"m",'
+                '"choices":[{"index":0,"delta":{"role":"assistant",'
+                '"content":"clean ok"},"finish_reason":null}]}\n\n'
+                'data: {"id":"c2","object":"chat.completion.chunk","created":1,"model":"m",'
+                '"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+                "data: [DONE]\n\n"
+            )
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=sse.encode("utf-8"),
+        )
+
+    def _bind_mock_sdk(session) -> None:
+        http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+        session._session_orchestrator.llm_client._client = AsyncOpenAI(
+            api_key="test-key",
+            base_url="https://mock.test/v1",
+            http_client=http_client,
+            max_retries=0,
+        )
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    data = tmp_path / "data"
+
+    async with Engine(data_dir=data) as engine:
+        engine.save_connection(
+            views.ConnectionInput(
+                name="mock",
+                base_url="https://mock.test/v1",
+                api_key="test-key",
+                default_model="m",
+            )
+        )
+        # memory.py stays untouched; raw surrogate in memory still cannot crash the session.
+        engine.save_memory(
+            views.MemoryInput(content="remember bad \ud800 marker", tags=("tag\udfff",))
+        )
+
+        session = engine.create_session(ws)
+        _bind_mock_sdk(session)
+        await session.start()
+        try:
+            r1 = await session.submit("turn 1")
+            assert r1 == "bad \ufffd reply"
+            session._session_orchestrator._messages.messages.append(
+                {"role": "user", "content": "direct \ud800 message"}
+            )
+            r2 = await session.submit("turn 2")
+            assert r2 == "clean ok"
+            engine.save_session(session)
+        finally:
+            await session.close()
+
+    # Corrupt the saved session archive on disk with a literal \ud800 escape and restore.
+    session_files = list((data / "sessions").glob("*/session.json"))
+    assert len(session_files) == 1
+    raw_archive = session_files[0].read_text(encoding="utf-8")
+    session_files[0].write_text(
+        raw_archive.replace("clean ok", "legacy \\ud800 ok"),
+        encoding="utf-8",
+    )
+
+    async with Engine(data_dir=data) as engine2:
+        restored = engine2.restore_sessions()
+        assert len(restored.sessions) == 1
+        s2 = restored.sessions[0].session
+        _bind_mock_sdk(s2)
+        await s2.start()
+        try:
+            r3 = await s2.submit("turn 3 after restore")
+            assert r3 == "clean ok"
+        finally:
+            await s2.close()
+
+    assert len(received_bodies) == 3
+    # Confirm egress sanitized the memory marker in the outbound system prompt.
+    assert "remember bad \ufffd marker" in received_bodies[0]["messages"][0]["content"]

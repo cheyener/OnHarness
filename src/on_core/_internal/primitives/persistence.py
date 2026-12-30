@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
@@ -160,6 +161,55 @@ class DataPaths:
         if subagent:
             return Path(tempfile.gettempdir()) / f"on-harness-subagent-{session_id}"
         return self.sessions_dir / session_id / OUTPUTS_DIR_NAME
+
+
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def sanitize_utf8_text(text: str) -> str:
+    """Replace unpaired UTF-16 surrogates with U+FFFD so ``text`` is valid UTF-8."""
+    if text.isascii():
+        return text
+    try:
+        text.encode("utf-8")
+        return text
+    except UnicodeEncodeError:
+        return _SURROGATE_RE.sub("\ufffd", text)
+
+
+def sanitize_utf8_value(value: object) -> object:
+    """Recursively replace unpaired surrogates in JSON-like strings/containers."""
+    if isinstance(value, str):
+        return sanitize_utf8_text(value)
+    if isinstance(value, list):
+        changed = False
+        items: list[object] = []
+        for item in value:
+            cleaned = sanitize_utf8_value(item)
+            if cleaned is not item:
+                changed = True
+            items.append(cleaned)
+        return items if changed else value
+    if isinstance(value, tuple):
+        changed = False
+        items_t: list[object] = []
+        for item in value:
+            cleaned = sanitize_utf8_value(item)
+            if cleaned is not item:
+                changed = True
+            items_t.append(cleaned)
+        return tuple(items_t) if changed else value
+    if isinstance(value, dict):
+        changed = False
+        out: dict[object, object] = {}
+        for k, v in value.items():
+            ck = sanitize_utf8_text(k) if isinstance(k, str) else k
+            cv = sanitize_utf8_value(v)
+            if ck is not k or cv is not v:
+                changed = True
+            out[ck] = cv
+        return out if changed else value
+    return value
 
 
 def read_json_object(path: Path) -> Mapping[str, object] | None:
