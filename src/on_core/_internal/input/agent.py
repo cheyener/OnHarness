@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..primitives.confined_fs import read_confined_bytes
 from ..state.constants import DEFAULT_MAX_STEPS, SUBAGENT_MAX_STEPS
 from ..state.types import DEFAULT_SUBAGENT_DESCRIPTIONS, ApprovalMode
 from .prompt import (
@@ -85,16 +86,15 @@ DEFAULT_SUBAGENT_PROFILES: dict[str, AgentProfile] = default_subagent_profiles(
 
 def load_project_instructions(workspace: Path) -> str:
     """Read ``AGENTS.md`` inside the workspace, bounded and failure-safe."""
-    root = Path(workspace).expanduser().resolve()
+    root = Path(workspace).expanduser()
     try:
-        path = (root / AGENTS_FILENAME).resolve()
-    except OSError:
-        return ""
-    if not path.is_relative_to(root) or not path.is_file():
-        return ""
-    try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
+        raw = read_confined_bytes(
+            root,
+            root / AGENTS_FILENAME,
+            allow_internal_symlinks=True,
+        )
+        text = raw.decode("utf-8")
+    except (OSError, UnicodeError, ValueError):
         return ""
     text = text.strip()
     if len(text) > AGENTS_MAX_CHARS:

@@ -39,6 +39,7 @@ def test_required_layers_and_single_file_modules_exist() -> None:
     for layer in LAYER_ORDER:
         assert (INTERNAL / layer).is_dir(), f"missing layer directory: {layer}"
     expected_files = (
+        "primitives/confined_fs.py",
         "primitives/persistence.py",
         "primitives/shell_env.py",
         "state/types.py",

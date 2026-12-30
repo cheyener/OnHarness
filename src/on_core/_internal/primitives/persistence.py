@@ -19,6 +19,8 @@ from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
+from .confined_fs import confined_target, read_confined_bytes
+
 APP_DIR = ".on-harness"  # checkout-local dir in dev and per-project data
 APP_NAME = "OnHarness"  # packaged per-user dir on macOS / Windows
 XDG_APP_NAME = "on-harness"  # packaged per-user dir on Linux
@@ -231,6 +233,7 @@ def write_json(
     mode: WriteMode = "replace",
     drop_keys: Sequence[str] = (),
     max_bytes: int | None = None,
+    confined_root: Path | None = None,
 ) -> None:
     """Write one JSON document atomically (``0600`` file, ``0700`` dir).
 
@@ -241,7 +244,9 @@ def write_json(
       unknown top-level keys; an unreadable existing file is treated as empty.
     - ``create``: write only when the file does not exist yet.
 
-    ``drop_keys`` removes those top-level keys after combining.
+    ``drop_keys`` removes those top-level keys after combining. When
+    ``confined_root`` is set, parent directories and the target leaf are
+    verified without following symlinks via ``confined_fs``.
     """
     if mode not in ("replace", "merge", "create"):
         raise ValueError(f"unknown persistence write mode: {mode!r}")
@@ -252,7 +257,19 @@ def write_json(
         return
 
     if mode == "merge":
-        existing = read_json_object(path)
+        existing: Mapping[str, object] | None = None
+        if confined_root is not None:
+            try:
+                raw_bytes = read_confined_bytes(confined_root, path)
+                loaded: object = json.loads(raw_bytes.decode("utf-8-sig"))
+                if isinstance(loaded, Mapping):
+                    existing = loaded
+            except FileNotFoundError:
+                existing = None
+            except (OSError, UnicodeError, ValueError):
+                existing = None
+        else:
+            existing = read_json_object(path)
         document: dict[str, object] = dict(existing) if existing is not None else {}
         document.update(payload)
     else:
@@ -276,7 +293,7 @@ def write_json(
 
     if max_bytes is not None and len(data) > max_bytes:
         raise ValueError(f"{path.name} exceeds the {max_bytes}-byte limit")
-    _atomic_write_bytes(path, data)
+    _atomic_write_bytes(path, data, confined_root=confined_root)
 
 
 def write_text(
@@ -286,13 +303,14 @@ def write_text(
     encoding: str = "utf-8",
     mode: int = 0o644,
     dir_mode: int = 0o755,
+    confined_root: Path | None = None,
 ) -> None:
     """Atomically write a UTF-8 text file through the shared atomic outlet."""
     try:
         data = text.encode(encoding)
     except UnicodeError as exc:
         raise ValueError(f"could not encode {path.name}: {exc}") from exc
-    _atomic_write_bytes(path, data, mode=mode, dir_mode=dir_mode)
+    _atomic_write_bytes(path, data, mode=mode, dir_mode=dir_mode, confined_root=confined_root)
 
 
 def _atomic_write_bytes(
@@ -301,14 +319,78 @@ def _atomic_write_bytes(
     *,
     mode: int = 0o600,
     dir_mode: int = 0o700,
+    confined_root: Path | None = None,
 ) -> None:
     """Atomically write ``data`` to ``path`` via a private temporary file."""
+    temp_name = f".{path.name}.{os.getpid()}.{uuid4().hex}.tmp"
+    if confined_root is not None:
+        with confined_target(
+            confined_root,
+            path,
+            allow_internal_symlinks=False,
+            create_parents=True,
+        ) as slot:
+            slot.ensure_not_symlink()
+            if slot.dir_fd is not None:
+                # POSIX confined path: keep temp creation, fsync, fchmod, and
+                # atomic rename pinned to the verified parent directory fd.
+                flags = (
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_CLOEXEC", 0)
+                )
+                fd = os.open(temp_name, flags, mode, dir_fd=slot.dir_fd)
+                try:
+                    with os.fdopen(fd, "wb") as handle:
+                        handle.write(data)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                        if hasattr(os, "fchmod"):
+                            try:
+                                os.fchmod(handle.fileno(), mode)
+                            except OSError:
+                                pass
+                    slot.ensure_not_symlink()
+                    os.replace(
+                        temp_name,
+                        slot.target,
+                        src_dir_fd=slot.dir_fd,
+                        dst_dir_fd=slot.dir_fd,
+                    )
+                except BaseException:
+                    try:
+                        os.unlink(temp_name, dir_fd=slot.dir_fd)
+                    except OSError:
+                        pass
+                    raise
+                return
+            # Windows fallback: slot.target is a verified absolute Path.
+            target_path = Path(slot.target)
+            temp = target_path.with_name(temp_name)
+            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(data)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                slot.recheck()
+                os.replace(temp, target_path)
+            except BaseException:
+                try:
+                    temp.unlink()
+                except OSError:
+                    pass
+                raise
+            return
+
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         path.parent.chmod(dir_mode)
     except OSError:
         pass
-    temp = path.with_name(f".{path.name}.{os.getpid()}.{uuid4().hex}.tmp")
+    temp = path.with_name(temp_name)
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
     try:
         with os.fdopen(fd, "wb") as handle:

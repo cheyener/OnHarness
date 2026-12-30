@@ -6,15 +6,19 @@ import asyncio
 import fnmatch
 import os
 import re
-import stat
 import threading
 from collections.abc import Iterator
 from pathlib import Path
-from typing import BinaryIO
 
 from ....state.types import ToolCapability
 from .._base import Tool, ToolMode, absolute_path
-from ._lines import BinaryFile, ScanCancelled, iter_checked_chunks, iter_file_lines
+from ._lines import (
+    BinaryFile,
+    ScanCancelled,
+    iter_checked_chunks,
+    iter_file_lines,
+    open_regular_read,
+)
 
 GREP_DEFAULT_LIMIT = 100  # default max matching lines returned by grep
 GREP_MAX_LIMIT = 10_000  # hard cap on matching lines returned by grep
@@ -30,26 +34,6 @@ _NOTE_PATH_LIMIT = 5
 # Bounds on grep `include` brace expansion so short inputs cannot blow memory.
 _MAX_EXPANDED_INCLUDE_PATTERNS = 256
 _MAX_EXPANDED_INCLUDE_CHARS = 16 * 1024
-
-
-def _open_regular_read(target: Path) -> BinaryIO | None:
-    """Open ``target`` for reading only if it is a regular file.
-
-    On POSIX, O_NONBLOCK ensures a FIFO swapped in after is_file() cannot block
-    in open(2); fstat() verifies the opened descriptor is a regular file.
-    Returns ``None`` when the opened descriptor is not a regular file.
-    """
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-    fd = os.open(target, flags)
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return None
-        handle = os.fdopen(fd, "rb")
-        fd = -1
-        return handle
-    finally:
-        if fd >= 0:
-            os.close(fd)
 
 
 def _iter_files(base: Path, include_hidden: bool = False) -> Iterator[Path]:
@@ -195,7 +179,7 @@ def grep_files(
         # NUL check), and an unreadable tail discards nothing already shown.
         file_matches: list[tuple[int, str]] = []
         try:
-            handle = _open_regular_read(target)
+            handle = open_regular_read(target)
             if handle is None:
                 if not base_is_dir:
                     raise ValueError(f"Search path is not a regular file or directory: {base}")

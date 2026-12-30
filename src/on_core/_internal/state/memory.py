@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import math
+import os
 import re
 import threading
 import time
@@ -13,6 +15,12 @@ from pathlib import Path
 from uuid import uuid4
 
 from ..primitives import persistence as _persistence
+from ..primitives.confined_fs import (
+    confined_target,
+    is_symlink_or_reparse,
+    read_confined_bytes,
+    resolve_confined_dir,
+)
 from .constants import (
     MEMORY_CONTENT_MAX_CHARS,
     MEMORY_ENTRIES_MAX,
@@ -147,49 +155,19 @@ def project_memories_dir(workspace: str | Path) -> Path:
     return Path(normalize_project(workspace)) / PROJECT_MEMORIES_PATH
 
 
-def _check_safe_memory_dir(
-    directory: Path,
-    *,
-    workspace: str | Path | None = None,
-) -> None:
-    """Reject symlinked memory directories and project dirs escaping workspace."""
+def _confined_root_for(directory: Path, workspace: str | Path | None) -> Path:
+    """Return the confinement root for memory I/O, rejecting symlinked roots."""
     if workspace is not None:
         root = Path(normalize_project(workspace))
-        current = root
-        for part in PROJECT_MEMORIES_PATH.parts:
-            current = current / part
-            if current.is_symlink():
-                raise ValueError(
-                    f"project memory directory must not contain symlinks: {current}"
-                )
-        try:
-            resolved_root = root.resolve()
-            resolved_dir = directory.resolve()
-        except OSError as exc:
-            raise ValueError(f"could not resolve project memory directory: {exc}") from exc
-        if not resolved_dir.is_relative_to(resolved_root):
-            raise ValueError(f"project memory directory escapes workspace: {directory}")
-    elif directory.is_symlink():
+        if resolve_confined_dir(root, PROJECT_MEMORIES_PATH, allow_internal_symlinks=False) is None:
+            raise ValueError(
+                f"project memory directory must not contain symlinks or escape workspace: "
+                f"{directory}"
+            )
+        return root
+    if is_symlink_or_reparse(directory):
         raise ValueError(f"memory directory must not be a symlink: {directory}")
-
-
-def _check_safe_memory_file(
-    directory: Path,
-    file_path: Path,
-    *,
-    workspace: str | Path | None = None,
-) -> None:
-    """Reject symlinked memory dirs/files and paths escaping their directory."""
-    _check_safe_memory_dir(directory, workspace=workspace)
-    if file_path.is_symlink():
-        raise ValueError(f"memory file must not be a symlink: {file_path}")
-    try:
-        resolved_dir = directory.resolve()
-        resolved_file = file_path.resolve()
-    except OSError as exc:
-        raise ValueError(f"could not resolve memory file: {exc}") from exc
-    if not resolved_file.is_relative_to(resolved_dir):
-        raise ValueError(f"memory file escapes directory: {file_path}")
+    return directory
 
 
 def resolve_memory_dir(
@@ -568,13 +546,12 @@ def load_entries(
 ) -> tuple[tuple[MemoryEntry, ...], tuple[str, ...]]:
     """Read all valid record files in one directory; return ``(entries, warnings)``."""
     try:
-        _check_safe_memory_dir(directory, workspace=expected_project)
+        confined_root = _confined_root_for(directory, expected_project)
     except ValueError as exc:
         return (), (f"memories: {exc}; skipped",)
     if not directory.exists():
         return (), ()
     try:
-        resolved_dir = directory.resolve()
         raw_paths = sorted(directory.iterdir())
     except OSError as exc:
         return (), (f"memories: could not read directory: {exc}",)
@@ -584,24 +561,27 @@ def load_entries(
     for path in raw_paths:
         if path.suffix != ".json":
             continue
-        if path.is_symlink():
+        if is_symlink_or_reparse(path):
             warnings.append(f"memories/{path.name}: symlink skipped")
             continue
         if not path.is_file():
             continue
         try:
-            if not path.resolve().is_relative_to(resolved_dir):
-                warnings.append(f"memories/{path.name}: escapes memory directory; skipped")
-                continue
-        except OSError as exc:
-            warnings.append(f"memories/{path.name}: unreadable ({exc}); skipped")
+            raw_bytes = read_confined_bytes(
+                confined_root, path, allow_internal_symlinks=False
+            )
+            loaded: object = json.loads(raw_bytes.decode("utf-8-sig"))
+        except PermissionError as exc:
+            warnings.append(f"memories/{path.name}: {exc}; skipped")
             continue
-        raw = _persistence.read_json_object(path)
-        if raw is None:
+        except (OSError, UnicodeError, ValueError):
+            warnings.append(f"memories/{path.name}: unreadable or invalid JSON; skipped")
+            continue
+        if not isinstance(loaded, Mapping):
             warnings.append(f"memories/{path.name}: unreadable or invalid JSON; skipped")
             continue
         try:
-            entry = decode_record(raw, filename_id=path.stem)
+            entry = decode_record(loaded, filename_id=path.stem)
             if expected_scope is not None and entry.scope is not expected_scope:
                 raise ValueError(
                     f"expected scope '{expected_scope.value}', got '{entry.scope.value}'"
@@ -622,13 +602,19 @@ def write_entry(directory: Path, entry: MemoryEntry) -> None:
     if not is_valid_memory_id(entry.id):
         raise ValueError(f"invalid memory id: {entry.id!r}")
     workspace = entry.project if entry.scope is MemoryScope.PROJECT else None
+    confined_root = _confined_root_for(directory, workspace)
+    if workspace is None:
+        directory.mkdir(parents=True, exist_ok=True)
     target = directory / f"{entry.id}.json"
-    _check_safe_memory_file(directory, target, workspace=workspace)
-    _persistence.write_json(
-        target,
-        encode_record(entry),
-        mode="replace",
-    )
+    try:
+        _persistence.write_json(
+            target,
+            encode_record(entry),
+            mode="replace",
+            confined_root=confined_root,
+        )
+    except PermissionError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def delete_entry(
@@ -640,9 +626,26 @@ def delete_entry(
     """Remove one record file; a missing file is already deleted."""
     if not is_valid_memory_id(memory_id):
         raise ValueError(f"invalid memory id: {memory_id!r}")
+    confined_root = _confined_root_for(directory, workspace)
+    if not directory.exists():
+        return
     target = directory / f"{memory_id}.json"
-    _check_safe_memory_file(directory, target, workspace=workspace)
-    target.unlink(missing_ok=True)
+    try:
+        with confined_target(
+            confined_root, target, allow_internal_symlinks=False, create_parents=False
+        ) as slot:
+            slot.ensure_not_symlink()
+            if slot.dir_fd is not None:
+                try:
+                    os.unlink(slot.target, dir_fd=slot.dir_fd)
+                except FileNotFoundError:
+                    return
+            else:
+                Path(slot.target).unlink(missing_ok=True)
+    except FileNotFoundError:
+        return
+    except PermissionError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 _MANUAL_CREATE_FIELDS = frozenset({"content", "scope", "project", "kind", "tags", "pinned"})
