@@ -1255,9 +1255,7 @@ async def test_save_projects_config_oserror_in_on_turn_started_preserves_turn_an
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Issue #41: OSError saving desktop.json never kills TurnQueue or mutates config."""
-    from dataclasses import replace
-
+    """Issue #41 & PR D: turn start writes projects.json (not desktop.json) and isolates errors."""
     from on_desktop import host as host_mod
     from on_desktop.state.transcript import NoteItem
 
@@ -1277,32 +1275,105 @@ async def test_save_projects_config_oserror_in_on_turn_started_preserves_turn_an
             await host.mount()
             await host._activate_workspace(ws)
 
-            # Force save_desktop_config to fail with OSError when the first turn starts.
-            def fail_save(_path: Path, _cfg: DesktopConfig) -> None:
+            # Turn start must NOT touch desktop.json, and errors in engine.add_project
+            # must never kill TurnQueue or drop the turn.
+            desktop_writes: list[Path] = []
+
+            def fail_desktop(path: Path, _cfg: DesktopConfig) -> None:
+                desktop_writes.append(path)
+                raise AssertionError("desktop.json must not be written on turn start")
+
+            def fail_add_project(_path: str | Path):
                 raise PermissionError("read-only disk")
 
-            monkeypatch.setattr(host_mod, "save_desktop_config", fail_save)
-            # Clear projects from in-memory config so _on_turn_started attempts persistence.
-            host.desktop_config = replace(host.desktop_config, projects=())
+            monkeypatch.setattr(host_mod, "save_desktop_config", fail_desktop)
+            monkeypatch.setattr(engine, "add_project", fail_add_project)
             before_config = host.desktop_config
 
             entry = host.active
             assert entry.draft is True
-            # Replace LLM with a simple immediate answer so the full turn runs cleanly.
             entry.session._session_orchestrator.llm_client = FakeReplyLLM("hello back")
 
             reply = await entry.session.submit("first message")
             assert reply == "hello back"
             await entry.session.wait_until_idle()
 
-            # Turn completed cleanly (TurnFinished ran), desktop_config was NOT mutated
-            # before a successful write, and the disk error was surfaced as a note.
+            assert desktop_writes == []
             assert entry.busy is False
             assert host.desktop_config == before_config
             notes = [item.text for item in entry.transcript.items if isinstance(item, NoteItem)]
-            assert any(
-                "Could not save desktop settings" in n and "read-only disk" in n for n in notes
-            )
+            assert any("Could not save project list" in n and "read-only disk" in n for n in notes)
+        finally:
+            await host._shutdown()
+
+
+async def test_core_project_registry_migration_atomic_desktop_and_failed_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR D (#48, #78): core owns projects.json; desktop migrates once & skips failed opens."""
+    import json
+
+    from on_core._internal.state import projects as projects_mod
+    from on_desktop.config import extract_legacy_projects, save_desktop_config
+
+    # 1. Core projects.json CRUD, BOM, corrupt refusal, and Linux surrogate round-trip.
+    pfile = tmp_path / "projects.json"
+    proj_a = tmp_path / "proj-a"
+    proj_b = tmp_path / "proj-b"
+    proj_a.mkdir()
+    assert projects_mod.load_projects(pfile) == ()
+    assert projects_mod.add_project(pfile, f"{proj_a}/") == (str(proj_a.resolve()),)
+    assert projects_mod.add_project(pfile, proj_a) == (str(proj_a.resolve()),)
+    pfile.write_bytes(b"\xef\xbb\xbf" + pfile.read_bytes())
+    assert projects_mod.load_projects(pfile) == (str(proj_a.resolve()),)
+    # Non-UTF-8 Linux-style path survives round-trip because strict_utf8=False.
+    weird = str(tmp_path / "bad-\udcff-dir")
+    assert weird in projects_mod.add_project(pfile, weird)
+    assert projects_mod.remove_project(pfile, weird) == (str(proj_a.resolve()),)
+    pfile.write_text("{broken json", encoding="utf-8")
+    assert projects_mod.load_projects(pfile) == ()
+    with pytest.raises(ValueError, match="cannot be parsed"):
+        projects_mod.add_project(pfile, proj_b)
+
+    # 2. Engine API: add/save auto-register, remove(delete_sessions=True), busy protection.
+    data = tmp_path / "engine-data"
+    proj_b.mkdir()
+    async with Engine(data) as engine:
+        s_a = engine.create_session(proj_a)
+        engine.save_session(s_a, metadata={"title": "A"})
+        assert [p.path for p in engine.projects()] == [str(proj_a.resolve())]
+        assert engine.projects()[0].exists is True
+        await s_a.close()
+        engine.remove_project(proj_a, delete_sessions=True)
+        assert engine.projects() == ()
+        assert engine.restore_sessions().sessions == ()
+
+    # 3. Legacy desktop.json projects migrate cleanly and strip "projects" key (#48 atomic).
+    desktop_path = data / "desktop.json"
+    desktop_path.write_text(
+        json.dumps({"accent": "teal", "projects": [str(proj_a), str(proj_b)]}),
+        encoding="utf-8",
+    )
+    assert extract_legacy_projects(desktop_path) == (str(proj_a), str(proj_b))
+    cfg = DesktopConfig(accent="teal")
+    save_desktop_config(desktop_path, cfg)
+    saved_doc = json.loads(desktop_path.read_text(encoding="utf-8"))
+    assert "projects" not in saved_doc
+    assert saved_doc["accent"] == "teal"
+
+    # 4. Failed _open_session never registers the workspace (#78).
+    async with Engine(data) as engine:
+        host = DesktopHost(FakePage(), engine, cfg, desktop_path)  # type: ignore[arg-type]
+        try:
+            await host.mount()
+
+            def boom_create(_ws):
+                raise RuntimeError("cannot open")
+
+            monkeypatch.setattr(engine, "create_session", boom_create)
+            await host._activate_workspace(proj_b)
+            assert engine.projects() == ()
         finally:
             await host._shutdown()
 

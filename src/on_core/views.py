@@ -234,6 +234,15 @@ class HookEventOutput:
 
 
 @dataclass(frozen=True, slots=True)
+class ProjectOutput:
+    """One tracked project directory managed by Engine."""
+
+    path: str
+    name: str
+    exists: bool
+
+
+@dataclass(frozen=True, slots=True)
 class RestoredSessionOutput:
     """One persisted session loaded by ``Engine.restore_sessions``."""
 

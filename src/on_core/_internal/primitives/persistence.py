@@ -27,6 +27,7 @@ XDG_APP_NAME = "on-harness"  # packaged per-user dir on Linux
 CONFIG_NAME = "config.json"
 PERMISSIONS_NAME = "permissions.json"
 MCP_NAME = "mcp.json"
+PROJECTS_NAME = "projects.json"
 SESSIONS_DIR_NAME = "sessions"
 SKILLS_DIR_NAME = "skills"
 MEMORIES_DIR_NAME = "memories"
@@ -146,6 +147,10 @@ class DataPaths:
     @property
     def mcp_path(self) -> Path:
         return self.root / MCP_NAME
+
+    @property
+    def projects_path(self) -> Path:
+        return self.root / PROJECTS_NAME
 
     @property
     def sessions_dir(self) -> Path:

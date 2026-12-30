@@ -15,7 +15,13 @@ import flet as ft
 
 from on_core import Engine
 
-from .config import DESKTOP_CONFIG_NAME, DesktopConfig, load_desktop_config
+from .config import (
+    DESKTOP_CONFIG_NAME,
+    DesktopConfig,
+    extract_legacy_projects,
+    load_desktop_config,
+    save_desktop_config,
+)
 from .host import DesktopHost, configure_window
 from .restore import load_restored
 from .state.transcript import Transcript
@@ -423,6 +429,20 @@ def main() -> None:
             if not warning.startswith("Shell sandbox ")
         ]
         restored, warnings = load_restored(engine)
+        legacy_projects = extract_legacy_projects(desktop_path)
+        if legacy_projects is not None:
+            migrated_ok = True
+            for legacy_path in legacy_projects:
+                try:
+                    engine.add_project(legacy_path)
+                except (OSError, ValueError) as exc:
+                    migrated_ok = False
+                    warnings.append(f"Could not migrate project {legacy_path}: {exc}")
+            if migrated_ok:
+                try:
+                    save_desktop_config(desktop_path, desktop_config)
+                except OSError as exc:
+                    warnings.append(f"Could not update desktop settings after migration: {exc}")
         warnings = [*startup_warnings, *warnings]
         host = DesktopHost(
             page,

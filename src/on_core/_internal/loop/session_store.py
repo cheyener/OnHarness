@@ -15,7 +15,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from ..primitives.confined_fs import is_symlink_or_reparse, read_confined_bytes
-from ..primitives.persistence import load_json_mapping, write_json
+from ..primitives.persistence import load_json_mapping, normalize_project_path, write_json
 from .session_models import is_valid_session_id
 
 STORE_VERSION = 1
@@ -99,6 +99,26 @@ def discover_session_ids(root: Path) -> tuple[str, ...]:
     return tuple(
         sid for sid, _key in sorted(found.items(), key=lambda item: (-item[1][0], item[0]))
     )
+
+
+def session_ids_for_workspace(root: Path, workspace: str | Path) -> tuple[str, ...]:
+    """Return persisted session IDs whose saved workspace matches ``workspace``."""
+    target = normalize_project_path(workspace)
+    base = _root_dir(root)
+    matched: list[str] = []
+    for session_id in discover_session_ids(base):
+        warnings: list[str] = []
+        loaded = read_record(base, session_id, warnings)
+        if loaded is None:
+            continue
+        saved_workspace, _archive, _extra = loaded
+        try:
+            saved_key = normalize_project_path(saved_workspace)
+        except ValueError:
+            continue
+        if saved_key == target:
+            matched.append(session_id)
+    return tuple(matched)
 
 
 def read_record(
