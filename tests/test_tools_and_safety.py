@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+import threading
 from pathlib import Path
+from unittest.mock import Mock
 
 import httpx2
 import pytest
@@ -30,6 +32,7 @@ from on_core._internal.actions.tools.web._fetch import (
     fetch_page,
 )
 from on_core._internal.loop.tool_dispatch import call_tool_function
+from on_core._internal.primitives import shell_env
 from on_core._internal.state.constants import MAX_OUTPUT_CHARS
 
 
@@ -90,6 +93,63 @@ async def test_file_tools_round_trip_and_preserve_crlf(tmp_path: Path) -> None:
         )
         assert "TWO" in grep_out
         await session.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows skips the login-shell probe")
+async def test_shell_environment_isolates_waiter_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    calls = 0
+
+    def probe(_base: dict[str, str]) -> dict[str, str]:
+        nonlocal calls
+        calls += 1
+        loop.call_soon_threadsafe(started.set)
+        if not release.wait(timeout=5):
+            raise TimeoutError("probe was not released")
+        return {"PATH": "/fake/bin"}
+
+    monkeypatch.setattr(shell_env, "_read_login_environment", probe)
+    monkeypatch.setattr(shell_env, "_environment_task", None)
+    monkeypatch.setenv("ON_HARNESS_SHELL_ENV", "on")
+
+    first = asyncio.create_task(shell_env.shell_environment())
+    second = asyncio.create_task(shell_env.shell_environment())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+    finally:
+        release.set()
+
+    result = await second
+    assert result == {"PATH": "/fake/bin"}
+    result.clear()
+    assert await shell_env.shell_environment() == {"PATH": "/fake/bin"}
+    assert calls == 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows skips the login-shell probe")
+@pytest.mark.parametrize("failure", [asyncio.CancelledError, RuntimeError])
+async def test_shell_environment_retries_after_probe_failure(
+    monkeypatch: pytest.MonkeyPatch, failure: type[BaseException]
+) -> None:
+    probe = Mock(side_effect=[failure, {"PATH": "/retry/bin"}])
+    monkeypatch.setattr(shell_env, "_read_login_environment", probe)
+    monkeypatch.setattr(shell_env, "_environment_task", None)
+    monkeypatch.setenv("ON_HARNESS_SHELL_ENV", "on")
+
+    if failure is asyncio.CancelledError:
+        with pytest.raises(asyncio.CancelledError):
+            await shell_env.shell_environment()
+    else:
+        assert await shell_env.shell_environment() == dict(os.environ)
+
+    assert await shell_env.shell_environment() == {"PATH": "/retry/bin"}
 
 
 def _allow_executor_without_host_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:

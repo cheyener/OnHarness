@@ -286,6 +286,13 @@ def _is_disabled() -> bool:
     return value in {"0", "off", "false", "no"}
 
 
+def _clear_failed_probe(task: asyncio.Task[dict[str, str]]) -> None:
+    """Allow a retry even if every caller stopped waiting before the probe failed."""
+    global _environment_task
+    if task is _environment_task and (task.cancelled() or task.exception() is not None):
+        _environment_task = None
+
+
 async def shell_environment() -> dict[str, str]:
     """Return the cached login-shell environment for model shell commands.
 
@@ -305,16 +312,13 @@ async def shell_environment() -> dict[str, str]:
 
     if _environment_task is None:
         _environment_task = asyncio.create_task(asyncio.to_thread(_read_login_environment, base))
+        _environment_task.add_done_callback(_clear_failed_probe)
 
     try:
-        resolved = await _environment_task
-    except asyncio.CancelledError:
-        # The app is shutting down; do not leave a cancelled task cached.
-        _environment_task = None
-        raise
+        # Keep the shared probe running if one caller times out or is cancelled.
+        resolved = await asyncio.shield(_environment_task)
     except Exception:  # defensive: the probe must not break the session
         logger.exception("shell env: probe failed; using inherited env")
-        _environment_task = None
         return dict(os.environ)
 
     return dict(resolved)
