@@ -9,6 +9,7 @@ Frontends never import ``on_core._internal``.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import fields, is_dataclass, replace
 from pathlib import Path
@@ -28,6 +29,7 @@ _permissions_store = _internal.permissions_store
 _HookDispatcher = _internal.HookDispatcher
 _HookEventSpec = _internal.HookEventSpec
 _memory = _internal.memory
+_projects = _internal.projects
 _skills = _internal.skills
 _config = _internal.config
 _constants = _internal.constants
@@ -35,6 +37,8 @@ _persistence = _internal.persistence
 _sandbox = _internal.sandbox
 
 __all__ = ["Engine"]
+
+_logger = logging.getLogger(__name__)
 
 _LIVE_CONFIG_SCOPE = "live_config"
 _LIVE_RULES_SCOPE = "live_rules"
@@ -229,6 +233,15 @@ def _hook_event_view(spec: _HookEventSpec, fields: Sequence[str]) -> views.HookE
         description=spec.description,
         veto=spec.veto,
         fields=tuple(fields),
+    )
+
+
+def _project_view(path: str) -> views.ProjectOutput:
+    ws = Path(path)
+    return views.ProjectOutput(
+        path=path,
+        name=ws.name or path,
+        exists=ws.is_dir(),
     )
 
 
@@ -901,6 +914,56 @@ class Engine:
 
         return _restore_result_view(sessions, warnings)
 
+    def projects(self) -> tuple[views.ProjectOutput, ...]:
+        """Return tracked project directories managed by this ``Engine``."""
+        self._require_running()
+        return tuple(
+            _project_view(path) for path in _projects.load_projects(self._paths.projects_path)
+        )
+
+    def add_project(self, path: str | Path) -> views.ProjectOutput:
+        """Idempotently register a project directory in ``projects.json``."""
+        self._require_running()
+        key = _persistence.normalize_project_path(path)
+        _projects.add_project(self._paths.projects_path, key)
+        return _project_view(key)
+
+    def remove_project(
+        self,
+        path: str | Path,
+        *,
+        delete_sessions: bool = False,
+    ) -> None:
+        """Unregister a project directory from ``projects.json``.
+
+        Never touches files inside the project directory on disk. When
+        ``delete_sessions=True``, refuses if any live session for that project
+        is currently busy, then removes all persisted records for that project
+        before unregistering it. Callers remain responsible for closing live
+        ``Session`` handles they hold.
+        """
+        self._require_running()
+        target = _persistence.normalize_project_path(path)
+        if delete_sessions:
+            for live in self._sessions.values():
+                if not live.busy:
+                    continue
+                try:
+                    live_key = _persistence.normalize_project_path(
+                        live._session_orchestrator.snapshot().workspace
+                    )
+                except ValueError:
+                    continue
+                if live_key == target:
+                    raise RuntimeError(
+                        "Stop running conversations in this project before removing it."
+                    )
+            for session_id in _session_store.session_ids_for_workspace(
+                self._paths.sessions_dir, target
+            ):
+                _session_store.remove(self._paths.sessions_dir, session_id)
+        _projects.remove_project(self._paths.projects_path, target)
+
     def save_session(
         self,
         session: Session | str,
@@ -929,13 +992,18 @@ class Engine:
         live = self._require_live_session(session)
         if live.busy:
             raise RuntimeError("Cannot save a session while a turn is running")
+        workspace = live._session_orchestrator.snapshot().workspace
         _session_store.save(
             self._paths.sessions_dir,
             live.session_id,
-            live._session_orchestrator.snapshot().workspace,
+            workspace,
             live._session_orchestrator.export_archive(),
             metadata,
         )
+        try:
+            _projects.add_project(self._paths.projects_path, workspace)
+        except (OSError, ValueError) as exc:
+            _logger.warning("Could not register project %s in projects.json: %s", workspace, exc)
 
     def delete_session(self, session_id: str) -> None:
         """Delete one persisted session from disk.

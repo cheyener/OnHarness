@@ -94,15 +94,6 @@ _HOST_COMMANDS = (
 )
 
 
-def _normalize_project_path(path: str | Path) -> str:
-    """Return a canonical absolute path string for project deduplication."""
-    candidate = Path(path).expanduser()
-    try:
-        return str(candidate.resolve())
-    except OSError:
-        return str(candidate)
-
-
 def _resolve_new_project_dir(parent: str | Path, name: str) -> Path:
     """Validate and resolve a new project folder path without creating it."""
     folder_name = name.strip()
@@ -219,13 +210,17 @@ class DesktopHost:
             )
         self.desktop_config = desktop_config
         self.desktop_path = desktop_path
-        self._projects: list[str] = []
-        for saved_project in desktop_config.projects:
-            self._track_project(saved_project)
+        # Seed legacy desktop_config.workspace into Engine if projects.json is empty
+        # and callers constructed DesktopHost directly without app.py migration.
         if desktop_config.workspace:
-            self._track_project(desktop_config.workspace)
-        for entry in self._entries.values():
-            self._track_project(entry.session.snapshot().workspace)
+            try:
+                existing_keys = {p.path for p in self.engine.projects()}
+                if desktop_config.workspace not in existing_keys and Path(
+                    desktop_config.workspace
+                ).expanduser().is_dir():
+                    self.engine.add_project(desktop_config.workspace)
+            except (OSError, ValueError):
+                pass
         self.composer_input: ft.TextField | None = None
         self._persist = bool(persist)
         self._startup_warnings: list[str] = [
@@ -402,36 +397,18 @@ class DesktopHost:
             font_size=normalize_font_size(self.desktop_config.font_size),
         )
 
-    def _track_project(self, path: str | Path) -> str:
-        """Record a project directory in ``self._projects`` (deduplicated)."""
-        key = _normalize_project_path(path)
-        if key not in self._projects:
-            self._projects.append(key)
-        return key
-
-    def _save_projects_config(
+    def _save_active_workspace(
         self,
+        workspace: str | None,
         *,
-        workspace: str | None | object = ...,
         entry: _SessionEntry | None = None,
     ) -> bool:
-        """Persist the tracked project list (and optional active workspace).
+        """Persist only the last focused workspace tab in ``desktop.json``.
 
-        Mutates ``self.desktop_config`` only after ``save_desktop_config``
-        succeeds; disk errors are logged and surfaced non-fatally so they never
-        break turn callbacks or leave in-memory config ahead of disk.
+        Project registry ownership lives in ``on_core`` (``projects.json``).
+        Mutates ``self.desktop_config`` only after the atomic write succeeds.
         """
-        if workspace is ...:
-            updated = replace(
-                self.desktop_config,
-                projects=tuple(self._projects),
-            )
-        else:
-            updated = replace(
-                self.desktop_config,
-                workspace=workspace,  # type: ignore[arg-type]
-                projects=tuple(self._projects),
-            )
+        updated = replace(self.desktop_config, workspace=workspace)
         try:
             save_desktop_config(self.desktop_path, updated)
         except OSError as exc:
@@ -453,7 +430,7 @@ class DesktopHost:
         entry = self._entries.get(self._active_id)
         view = entry.session.snapshot() if entry is not None else None
         workspace = Path(view.workspace) if view is not None else None
-        active_ws_key = _normalize_project_path(workspace) if workspace is not None else ""
+        active_ws_key = view.workspace if view is not None else ""
         tabs: list[SessionTab] = []
         sessions_by_key: dict[str, list[SessionTab]] = {}
         for item in self._entries.values():
@@ -463,7 +440,7 @@ class DesktopHost:
                 continue
             item_view = item.session.snapshot()
             item_workspace = Path(item_view.workspace)
-            item_key = _normalize_project_path(item_workspace)
+            item_key = item_view.workspace
             tab = SessionTab(
                 id=item.session.session_id,
                 title=item.title or "New conversation",
@@ -476,7 +453,8 @@ class DesktopHost:
             )
             tabs.append(tab)
             sessions_by_key.setdefault(item_key, []).append(tab)
-        ordered_keys: list[str] = list(self._projects)
+        core_projects = self.engine.projects()
+        ordered_keys: list[str] = [p.path for p in core_projects]
         for key in sessions_by_key:
             if key not in ordered_keys:
                 ordered_keys.append(key)
@@ -611,9 +589,9 @@ class DesktopHost:
     def _memory_workspaces(self) -> tuple[str, ...]:
         """Known project roots scanned for ``<workspace>/.on-harness/memories``."""
         seen: dict[str, None] = {}
-        for path in self._projects:
-            if path:
-                seen[path] = None
+        for project in self.engine.projects():
+            if project.path:
+                seen[project.path] = None
         for item in self._entries.values():
             ws = item.session.snapshot().workspace
             if ws:
@@ -1016,10 +994,14 @@ class DesktopHost:
         session = entry.session
         # Sending the first message promotes a blank draft into a real session
         # so it immediately appears in the sidebar and persists at turn end.
+        # Project registration is owned by on_core (projects.json), so turn
+        # callbacks no longer write desktop.json (#41).
         entry.draft = False
-        workspace_key = self._track_project(session.snapshot().workspace)
-        if workspace_key not in self.desktop_config.projects:
-            self._save_projects_config(entry=entry)
+        try:
+            self.engine.add_project(session.snapshot().workspace)
+        except (OSError, ValueError) as exc:
+            logger.warning("Could not register project: %s", exc)
+            self._event(entry, add_note, f"Could not save project list: {exc}")
         for text in user_messages:
             self._event(entry, add_user, text)
         if entry.title is None and user_messages:
@@ -1172,7 +1154,7 @@ class DesktopHost:
         if self._closing:
             return
         if workspace is None:
-            if not self._projects:
+            if not self.engine.projects():
                 await self.pick_workspace()
                 return
             if self._page != "chat":
@@ -1189,10 +1171,14 @@ class DesktopHost:
         if self._page != "chat":
             self.close_page()
         target = Path(workspace).expanduser()
-        await self._open_session(target)
-        key = self._track_project(target)
-        if self.desktop_config.workspace != key or key not in self.desktop_config.projects:
-            self._save_projects_config(workspace=key)
+        if await self._open_session(target):
+            try:
+                key = self.engine.add_project(target).path
+            except (OSError, ValueError) as exc:
+                logger.warning("Could not register project %s: %s", target, exc)
+                key = str(target.resolve()) if target.exists() else str(target)
+            if self.desktop_config.workspace != key:
+                self._save_active_workspace(key)
         self._refresh()
 
     async def _activate_workspace(self, workspace: Path) -> None:
@@ -1201,9 +1187,13 @@ class DesktopHost:
             return
         if self._page != "chat":
             self.close_page()
-        await self._open_session(workspace)
-        key = self._track_project(workspace)
-        self._save_projects_config(workspace=key)
+        if await self._open_session(workspace):
+            try:
+                key = self.engine.add_project(workspace).path
+            except (OSError, ValueError) as exc:
+                logger.warning("Could not register project %s: %s", workspace, exc)
+                key = str(workspace.resolve()) if workspace.exists() else str(workspace)
+            self._save_active_workspace(key)
         self._refresh()
 
     def open_project_folder(self, path: str | Path) -> None:
@@ -1212,11 +1202,18 @@ class DesktopHost:
         if target.is_dir():
             _open_directory(target)
 
+    def _project_key(self, path: str | Path) -> str:
+        candidate = Path(path).expanduser()
+        try:
+            return str(candidate.resolve())
+        except OSError:
+            return str(candidate)
+
     def _entries_for_project(self, normalized_path: str) -> list[tuple[str, _SessionEntry]]:
         return [
             (sid, item)
             for sid, item in self._entries.items()
-            if _normalize_project_path(item.session.snapshot().workspace) == normalized_path
+            if self._project_key(item.session.snapshot().workspace) == normalized_path
         ]
 
     def request_remove_project(self, path: str | Path) -> None:
@@ -1227,7 +1224,7 @@ class DesktopHost:
         """
         if self._closing:
             return
-        target = _normalize_project_path(path)
+        target = self._project_key(path)
         matching = self._entries_for_project(target)
         if any(item.busy for _, item in matching):
             if self._active_id in self._entries:
@@ -1273,17 +1270,17 @@ class DesktopHost:
         """
         if self._closing:
             return
-        target = _normalize_project_path(path)
+        target = self._project_key(path)
         matching = self._entries_for_project(target)
         if any(item.busy for _, item in matching):
             return
 
-        self._projects = [p for p in self._projects if p != target]
+        remaining = [p.path for p in self.engine.projects() if p.path != target]
         matching_ids = {sid for sid, _ in matching}
         need_replacement = self._active_id in matching_ids or len(matching_ids) >= len(
             self._entries
         )
-        next_workspace = Path(self._projects[0]) if self._projects else None
+        next_workspace = Path(remaining[0]) if remaining else None
         if need_replacement:
             if next_workspace is not None:
                 await self._open_session(next_workspace)
@@ -1299,22 +1296,20 @@ class DesktopHost:
             item.closing = True
             await self._close_quietly(item.session)
             self._entries.pop(sid, None)
-            if self._persist and item.persisted:
-                try:
-                    self.engine.delete_session(sid)
-                except Exception as exc:  # noqa: BLE001 - record is orphaned
-                    self._note_active_failure("Could not delete session", exc)
-            await self._close_quietly(item.session)
+        try:
+            self.engine.remove_project(target, delete_sessions=self._persist)
+        except Exception as exc:  # noqa: BLE001 - report store failure without crashing UI
+            self._note_active_failure("Could not remove project", exc)
 
         saved_ws = self.desktop_config.workspace
         next_saved_ws = (
-            self._projects[0]
-            if self._projects
+            remaining[0]
+            if remaining
             else None
-            if saved_ws is None or _normalize_project_path(saved_ws) == target
+            if saved_ws is None or self._project_key(saved_ws) == target
             else saved_ws
         )
-        self._save_projects_config(workspace=next_saved_ws)
+        self._save_active_workspace(next_saved_ws)
         if need_replacement and self._active_id in self._entries:
             if self._set_transcript is not None:
                 self._set_transcript(lambda _t: self.active.transcript)
@@ -1471,10 +1466,14 @@ class DesktopHost:
             self._entries.pop(sid, None)
             await self._close_quietly(item.session)
 
-    async def _open_session(self, workspace: Path) -> None:
-        """Create, bind, start, and activate an in-memory draft in ``workspace``."""
+    async def _open_session(self, workspace: Path) -> bool:
+        """Create, bind, start, and activate an in-memory draft in ``workspace``.
+
+        Returns ``True`` when the session opened cleanly, ``False`` on failure
+        so callers never register or persist a failed workspace (#78).
+        """
         if self._closing:
-            return
+            return False
         previous_active = self._active_id
         session: Session | None = None
         entry: _SessionEntry | None = None
@@ -1491,6 +1490,7 @@ class DesktopHost:
                 self._set_transcript(lambda _t: entry.transcript)
             self._page = "chat"
             self._seed_composer("")
+            return True
         except Exception as exc:  # noqa: BLE001 - keep existing sessions usable
             if session is not None:
                 self._entries.pop(session.session_id, None)
@@ -1506,6 +1506,7 @@ class DesktopHost:
                 self._event(self.active, add_note, message)
             else:
                 self._startup_warnings.append(message)
+            return False
         finally:
             if self._active_id in self._entries:
                 self._refresh()

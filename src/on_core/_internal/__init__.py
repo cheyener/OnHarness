@@ -23,7 +23,7 @@ from .model.llm import (
     list_connection_models,
 )
 from .primitives import persistence, sandbox
-from .state import config, constants, memory, skills
+from .state import config, constants, memory, projects, skills
 
 __all__ = [
     "CommandInternal",
@@ -43,6 +43,7 @@ __all__ = [
     "permissions",
     "permissions_store",
     "persistence",
+    "projects",
     "sandbox",
     "session_store",
     "skills",

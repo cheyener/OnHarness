@@ -8,10 +8,12 @@ never rewrites runtime settings.
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 DESKTOP_CONFIG_NAME = "desktop.json"
 TOOL_RESULT_PREVIEW_CHARS_DEFAULT = 500
@@ -52,7 +54,6 @@ class DesktopConfig:
     window_width: int = 1200
     window_height: int = 1000
     workspace: str | None = None
-    projects: tuple[str, ...] = ()
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> "DesktopConfig":
@@ -93,16 +94,6 @@ class DesktopConfig:
         if isinstance(workspace, str) and workspace.strip():
             values["workspace"] = workspace.strip()
 
-        raw_projects = data.get("projects")
-        if isinstance(raw_projects, list):
-            seen: list[str] = []
-            for item in raw_projects:
-                if isinstance(item, str) and item.strip():
-                    cleaned = item.strip()
-                    if cleaned not in seen:
-                        seen.append(cleaned)
-            values["projects"] = tuple(seen)
-
         return cls(**values)
 
     def to_mapping(self) -> dict[str, Any]:
@@ -116,7 +107,6 @@ class DesktopConfig:
             "window_width": self.window_width,
             "window_height": self.window_height,
             "workspace": self.workspace,
-            "projects": list(self.projects),
         }
 
 
@@ -133,18 +123,46 @@ def load_desktop_config(path: Path) -> DesktopConfig:
     return DesktopConfig.from_mapping(data or {})
 
 
+def extract_legacy_projects(path: Path) -> tuple[str, ...] | None:
+    """Return legacy ``projects`` list from ``desktop.json``, or ``None`` if absent."""
+    data = _read_mapping(path)
+    if data is None or "projects" not in data:
+        return None
+    raw = data.get("projects")
+    if not isinstance(raw, list):
+        return ()
+    seen: list[str] = []
+    for item in raw:
+        if isinstance(item, str) and item.strip():
+            cleaned = item.strip()
+            if cleaned not in seen:
+                seen.append(cleaned)
+    return tuple(seen)
+
+
 def save_desktop_config(path: Path, config: DesktopConfig) -> None:
-    """Write desktop preferences to their own JSON file."""
+    """Atomically write desktop preferences to their own JSON file (#48)."""
+    data = (json.dumps(config.to_mapping(), ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(config.to_mapping(), ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    temp = path.with_name(f".{path.name}.{os.getpid()}.{uuid4().hex}.tmp")
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+    except BaseException:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _read_mapping(path: Path) -> Mapping[str, Any] | None:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError, ValueError):
         return None
     return data if isinstance(data, dict) else None
