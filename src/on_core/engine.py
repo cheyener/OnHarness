@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import fields, is_dataclass, replace
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import replace
+from enum import Enum
 from pathlib import Path
 
-from . import _internal, contracts, events
+from . import _internal, _projectors, contracts, events
 from . import version as _version
 from .session import Session
 
@@ -22,11 +23,9 @@ from .session import Session
 _session = _internal.loop
 _session_store = _internal.session_store
 _mcp = _internal.mcp
-_llm = _internal.llm
 _permissions = _internal.permissions
 _permissions_store = _internal.permissions_store
 _HookDispatcher = _internal.HookDispatcher
-_HookEventSpec = _internal.HookEventSpec
 _memory = _internal.memory
 _projects = _internal.projects
 _skills = _internal.skills
@@ -39,269 +38,48 @@ __all__ = ["Engine"]
 
 _logger = logging.getLogger(__name__)
 
-_LIVE_CONFIG_SCOPE = "live_config"
-_LIVE_RULES_SCOPE = "live_rules"
-_LIVE_MEMORY_SCOPE = "live_memory"
-_LIVE_SKILLS_SCOPE = "live_skills"
-_SERVICE_IDLE_SCOPE = "service_idle"
+
+class _MutationScope(Enum):
+    """Gate controlling whether a settings mutator may run while sessions are busy."""
+
+    LIVE = "live"
+    IDLE = "idle"
+
+
 _SETTINGS_CAPABILITY_SCOPES = (
-    ("runtime_config", _LIVE_CONFIG_SCOPE),
-    ("connections", _LIVE_CONFIG_SCOPE),
-    ("permissions", _LIVE_RULES_SCOPE),
-    ("skills", _LIVE_SKILLS_SCOPE),
-    ("mcp_servers", _SERVICE_IDLE_SCOPE),
-    ("memories", _LIVE_MEMORY_SCOPE),
+    ("runtime_config", _MutationScope.LIVE),
+    ("connections", _MutationScope.LIVE),
+    ("permissions", _MutationScope.LIVE),
+    ("skills", _MutationScope.LIVE),
+    ("mcp_servers", _MutationScope.IDLE),
+    ("memories", _MutationScope.LIVE),
 )
-
-
-def _spec_mapping(spec: object, *, omit_none: bool = False) -> Mapping[str, object]:
-    """Convert a typed view spec dataclass to a plain field mapping."""
-    if isinstance(spec, Mapping):
-        return spec
-    if is_dataclass(spec) and not isinstance(spec, type):
-        payload: dict[str, object] = {}
-        for field in fields(spec):
-            value = getattr(spec, field.name)
-            if omit_none and value is None:
-                continue
-            payload[field.name] = value
-        return payload
-    raise TypeError(f"unsupported spec type: {type(spec).__name__}")
-
-
-def _memory_view(entry: _memory.MemoryEntry) -> contracts.MemoryOutput:
-    """Project one internal memory record to the public view contract."""
-    return contracts.MemoryOutput(
-        id=entry.id,
-        content=entry.content,
-        scope=entry.scope,
-        project=entry.project,
-        kind=entry.kind,
-        tags=entry.tags,
-        pinned=entry.pinned,
-        source=entry.source,
-        source_session_id=entry.source_session_id,
-        created_at=entry.created_at,
-        updated_at=entry.updated_at,
-    )
-
-def _provider_preset_view(preset: _config.ProviderPresetInternal) -> contracts.ProviderPresetOutput:
-    """Project one internal provider preset to the public view."""
-    return contracts.ProviderPresetOutput(
-        provider=preset.id,
-        provider_label=preset.label,
-        base_url=preset.base_url,
-        model_hint=preset.model_hint,
-    )
-
-
-def _connection_view(
-    connection: _config.ConnectionInternal,
-    *,
-    is_default: bool,
-) -> contracts.ConnectionOutput:
-    """Project one saved connection to the public view (never exposing the key)."""
-    return contracts.ConnectionOutput(
-        name=connection.name,
-        provider=connection.provider,
-        provider_label=_config.PROVIDER_LABELS[connection.provider],
-        base_url=connection.base_url,
-        has_api_key=bool(connection.api_key),
-        is_default=is_default,
-        default_model=connection.default_model,
-        default_context_window=connection.default_context_window,
-    )
-
-
-def _model_option_view(option: _llm.ModelOptionInternal) -> contracts.ModelOptionOutput:
-    """Project one discovered model to the public view."""
-    return contracts.ModelOptionOutput(
-        id=option.id,
-        name=option.name,
-        context=option.context,
-        featured=option.featured,
-    )
-
-
-def _quota_window_view(window: _llm.QuotaWindowInternal) -> contracts.QuotaWindowOutput:
-    """Project one provider quota window to the public view."""
-    return contracts.QuotaWindowOutput(
-        label=window.label,
-        percent=window.percent,
-        status=window.status,
-        resets_at=window.resets_at,
-    )
-
-
-def _connection_usage_view(usage: _llm.ConnectionUsageInternal) -> contracts.ConnectionUsageOutput:
-    """Project provider quota usage to the public view."""
-    return contracts.ConnectionUsageOutput(
-        windows=tuple(_quota_window_view(window) for window in usage.windows)
-    )
-
-
-def _shell_rules_view(shell_rules: Mapping[str, Sequence[str]]) -> contracts.ShellRules:
-    """Project raw deny/confirm shell rule lists to the public view."""
-    return contracts.ShellRules(
-        deny=tuple(shell_rules.get(contracts.PermissionAction.DENY, ())),
-        confirm=tuple(shell_rules.get(contracts.PermissionAction.CONFIRM, ())),
-    )
-
-
-def _permissions_view(
-    *,
-    path: str,
-    exists: bool,
-    is_default: bool,
-    shell_rules: Mapping[str, Sequence[str]],
-    default_shell_rules: Mapping[str, Sequence[str]],
-    warnings: Sequence[str],
-) -> contracts.PermissionsOutput:
-    """Project a permissions store snapshot to the public view."""
-    return contracts.PermissionsOutput(
-        path=path,
-        exists=exists,
-        is_default=is_default,
-        shell_rules=_shell_rules_view(shell_rules),
-        default_shell_rules=_shell_rules_view(default_shell_rules),
-        warnings=tuple(warnings),
-    )
-
-
-def _permission_decision_view(
-    decision: _permissions.PermissionDecision,
-) -> contracts.PermissionDecisionOutput:
-    """Project one internal permission decision to the public view."""
-    return contracts.PermissionDecisionOutput(
-        action=decision.result,
-        stage=decision.stage,
-        reason=decision.reason,
-        rule_id=decision.rule_id,
-    )
-
-
-def _shell_preview_view(
-    raw: Mapping[str, _permissions.PermissionDecision],
-) -> contracts.ShellPermissionPreviewOutput:
-    """Project plan/build shell preview decisions to the public view."""
-    return contracts.ShellPermissionPreviewOutput(
-        plan=_permission_decision_view(raw[contracts.ApprovalMode.PLAN]),
-        build=_permission_decision_view(raw[contracts.ApprovalMode.BUILD]),
-    )
-
-
-def _skill_view(info: _skills.SkillInternal) -> contracts.SkillOutput:
-    """Project one discovered skill to the public view."""
-    return contracts.SkillOutput(name=info.name, description=info.description, scope=info.scope)
-
-
-def _mcp_server_view(
-    config: _mcp.McpServerInternal,
-    status: _mcp.McpServerStatus | None,
-) -> contracts.McpServerOutput:
-    """Merge one MCP server's config and live status into the public view."""
-    if status is not None:
-        state = status.state
-        tools = tuple(tool.tool_name for tool in status.tools)
-        error = status.error
-    else:
-        state = (
-            contracts.McpServerState.DISABLED
-            if not config.enabled
-            else contracts.McpServerState.CONNECTING
-        )
-        tools = ()
-        error = ""
-    return contracts.McpServerOutput(
-        name=config.name,
-        transport=config.transport,
-        command=config.command,
-        args=config.args,
-        env=config.env,
-        cwd=config.cwd,
-        url=config.url,
-        headers=config.headers,
-        enabled=config.enabled,
-        timeout_s=config.timeout_s,
-        state=state,
-        tools=tools,
-        error=error,
-    )
-
-
-def _hook_event_view(spec: _HookEventSpec, fields: Sequence[str]) -> contracts.HookEventOutput:
-    """Project one supported hook event's metadata to the public view."""
-    return contracts.HookEventOutput(
-        name=spec.name,
-        description=spec.description,
-        veto=spec.veto,
-        fields=tuple(fields),
-    )
-
-
-def _project_view(path: str) -> contracts.ProjectOutput:
-    ws = Path(path)
-    return contracts.ProjectOutput(
-        path=path,
-        name=ws.name or path,
-        exists=ws.is_dir(),
-    )
-
-
-def _restored_session_view(
-    session: Session,
-    metadata: dict[str, object],
-) -> contracts.RestoredSessionOutput:
-    """Pair one live restored Session handle with its stored metadata."""
-    return contracts.RestoredSessionOutput(session=session, metadata=metadata)
-
-
-def _restore_result_view(
-    sessions: Sequence[contracts.RestoredSessionOutput] = (),
-    warnings: Sequence[str] = (),
-) -> contracts.RestoreSessionsOutput:
-    """Project restored sessions and warnings to the public result view."""
-    return contracts.RestoreSessionsOutput(
-        sessions=tuple(sessions),
-        warnings=tuple(warnings),
-    )
 
 
 class Engine:
     """Single application-level coordinator over ``on_core._internal``.
 
     Owns configuration, user paths, session creation/persistence, long-term
-    memory, and MCP lifecycle. Every frontend creates one ``Engine`` instance
-    at startup, awaits
-    :meth:`start` (or uses ``async with Engine() as engine:``), and awaits
-    :meth:`shutdown` on exit (which automatically closes any remaining active
-    sessions before shutting down shared services).
+    memory, and MCP lifecycle. Frontends construct one ``Engine``, await
+    :meth:`start` (or use ``async with Engine() as engine:``), and await
+    :meth:`shutdown` on exit.
 
     Lifecycle: ``created -> running -> terminated``. Read-only config/path/static
-    queries and :meth:`status` work in any state; session/config/MCP operations
-    require ``running``. ``start()`` is idempotent while running. ``terminated``
-    is terminal: a shut-down engine cannot be started again (create a new
-    ``Engine`` for a new application run). ``shutdown()`` releases session
-    tasks/clients and MCP connections and is idempotent; all previously returned
-    ``Session`` handles become inert closed tombstones.
+    queries and :meth:`status` work in any state; mutating and session operations
+    require ``running``. ``terminated`` is terminal; create a new ``Engine`` for
+    another run.
 
     Settings mutation contract:
-      * runtime config, connections, permissions, skills, and memories are live-safe;
-        busy sessions apply config/connection changes at their operation
-        boundary, permission files take effect on the next tool authorization,
-        and memory edits take effect immediately via ``memory_search``
-        (existing sessions keep their session-start system prompt snapshot)
-      * MCP server mutations require no active conversation (``service_idle``)
-      * :meth:`settings_capabilities` reads the same scope gate used to enforce
-        every write, so UI availability cannot drift from core policy
-      * Pure writes return ``None`` and raise on validation/runtime failure;
-        operations that may produce non-fatal warnings (``start``, ``reload_*``,
-        MCP mutations) return ``tuple[str, ...]``
-      * :meth:`subscribe` emits domain change notices (including background
-        agent ``memory_write`` updates)
+      * runtime config, connections, permissions, skills, and memories are
+        live-safe; MCP server mutations require no active conversation
+      * :meth:`settings_capabilities` reads the same scope gate enforced on writes
+      * pure writes return ``None`` and raise on error; warning-producing calls
+        (``start``, ``reload_*``, MCP mutations) return ``tuple[str, ...]``
+      * :meth:`subscribe` emits domain change notices (config/connections emit
+        via ``ConfigStore``, memories via ``_memory.subscribe_changes``, and
+        permissions/skills/MCP emit explicitly after each mutation)
     """
 
-    # Static version label and option bounds supported by core.
     version_label = _version.DISPLAY_VERSION
     reasoning_effort_choices = _constants.EFFORT_CHOICES
     mcp_transport_choices = _mcp.MCP_TRANSPORT_CHOICES
@@ -309,23 +87,7 @@ class Engine:
     context_window_max = _constants.WINDOW_MAX
 
     def __init__(self, data_dir: Path | str | None = None) -> None:
-        """Initialize a local persisted engine backed by disk storage.
-
-        Every ``save_*`` mutation persists to ``data_dir`` (or the default
-        ``.on-harness`` directory when omitted). For a one-off model or API
-        key without touching ``config.json``, pass an ephemeral
-        :class:`contracts.ConnectionInput` to :meth:`create_session` or
-        :meth:`Session.set_ephemeral_connection`.
-
-        Args:
-            data_dir: Optional custom directory replacing the default
-                ``.on-harness`` data directory (useful for multi-profile or
-                test isolation).
-
-        Raises:
-            TypeError: If ``data_dir`` is neither ``None``, ``str``, nor
-                ``Path``.
-        """
+        """Initialize a persisted engine backed by ``data_dir`` (or default ``.on-harness``)."""
         if data_dir is not None and not isinstance(data_dir, (str, Path)):
             raise TypeError(
                 f"data_dir must be str, Path, or None, got {type(data_dir).__name__}"
@@ -378,11 +140,7 @@ class Engine:
             self._emit_change(contracts.SettingsDomain.CONNECTIONS)
 
     def subscribe(self, listener: Callable[[contracts.SettingsDomain], None]) -> Callable[[], None]:
-        """Subscribe to settings/domain change notifications.
-
-        Returns an unsubscribe callable. Listener exceptions are isolated so
-        subscribers never break core mutations.
-        """
+        """Subscribe to settings/domain change notices; listener errors are isolated."""
         if not callable(listener):
             raise TypeError("listener must be callable")
         self._change_listeners.append(listener)
@@ -408,43 +166,30 @@ class Engine:
         if self._state != contracts.EngineState.RUNNING:
             raise RuntimeError("Engine is not running; await engine.start() first")
 
-    def _mutation_scope_allows(self, scope: str) -> bool:
+    def _mutation_scope_allows(self, scope: _MutationScope) -> bool:
         """Return whether one mutation scope is currently allowed."""
-        if scope in (
-            _LIVE_CONFIG_SCOPE,
-            _LIVE_RULES_SCOPE,
-            _LIVE_MEMORY_SCOPE,
-            _LIVE_SKILLS_SCOPE,
-        ):
+        if scope is _MutationScope.LIVE:
             return True
-        if scope == _SERVICE_IDLE_SCOPE:
+        if scope is _MutationScope.IDLE:
             return not any(session.busy for session in list(self._sessions.values()))
         raise ValueError(f"unknown mutation scope: {scope!r}")
+
+    def _ensure_mutation_allowed(self, scope: _MutationScope, action: str) -> None:
+        """Enforce lifecycle and busy-session scope; shared by every settings mutator."""
+        self._require_running()
+        if not self._mutation_scope_allows(scope):
+            raise RuntimeError(f"Cannot {action} while a conversation is running")
 
     def _default_connection_configured(self) -> bool:
         conn = self._config_store.config.default_connection_config
         return bool(conn is not None and conn.api_key.strip() and conn.default_model.strip())
 
     def status(self) -> contracts.EngineStatusOutput:
-        """Return this engine's read-only lifecycle and configuration status.
-
-        Safe to call in any lifecycle state.
-
-        Returns:
-            ``contracts.EngineStatusOutput`` with ``state`` ("created" | "running" |
-            "terminated"), ``model_configured`` (the default connection can
-            run model turns), and ``sandbox`` (OS-level shell sandbox status).
-        """
-        sb = _sandbox.sandbox_status()
+        """Return read-only lifecycle, default-model, and sandbox status in any state."""
         return contracts.EngineStatusOutput(
             state=self._state,
             model_configured=self._default_connection_configured(),
-            sandbox=contracts.SandboxStatusOutput(
-                enabled=sb.enabled,
-                backend=sb.backend,
-                reason=sb.reason,
-                installable=sb.installable,
-            ),
+            sandbox=_projectors.sandbox_status_view(_sandbox.sandbox_status()),
         )
 
     async def install_shell_sandbox(
@@ -458,31 +203,10 @@ class Engine:
         """
         sb = await asyncio.to_thread(_sandbox.install_windows_sandbox, on_progress=on_progress)
         self._emit_change(contracts.SettingsDomain.PERMISSIONS)
-        return contracts.SandboxStatusOutput(
-            enabled=sb.enabled,
-            backend=sb.backend,
-            reason=sb.reason,
-            installable=sb.installable,
-        )
-
-    def _ensure_mutation_allowed(self, scope: str, action: str) -> None:
-        """Enforce one mutation scope; shared by every settings mutator."""
-        self._require_running()
-        if not self._mutation_scope_allows(scope):
-            raise RuntimeError(f"Cannot {action} while a conversation is running")
+        return _projectors.sandbox_status_view(sb)
 
     def settings_capabilities(self) -> contracts.SettingsCapabilitiesOutput:
-        """Return read-only availability flags for settings groups.
-
-        Requires a running Engine.
-
-        Returns:
-            ``contracts.SettingsCapabilitiesOutput`` with boolean fields
-            ``runtime_config``, ``connections``, ``permissions``, ``skills``,
-            ``mcp_servers``, and ``memories``. Values come from the same
-            mutation-scope gate that enforces each write, so a stale UI can
-            never bypass policy.
-        """
+        """Return mutation availability flags derived from the live scope gate."""
         self._require_running()
         values = {
             capability_name: self._mutation_scope_allows(scope)
@@ -500,19 +224,10 @@ class Engine:
     # -- lifecycle -------------------------------------------------------
 
     async def start(self, *, include_sandbox_warning: bool = True) -> tuple[str, ...]:
-        """Start shared services (seed default permissions, connect enabled MCP servers).
+        """Start shared services (permissions, memory check, MCP). Idempotent while running.
 
-        Lifecycle: ``created -> running``. Calling ``start()`` while already
-        running is idempotent and returns ``()``. Calling ``start()`` after
-        ``shutdown()`` raises ``RuntimeError`` because ``terminated`` is
-        terminal; construct a new :class:`Engine` for a new application run.
-        On startup failure, MCP resources are rolled back and the engine
-        remains created so ``start()`` can be retried. Pass
-        ``include_sandbox_warning=False`` when the caller renders
-        :attr:`EngineStatusOutput.sandbox` directly.
-
-        Returns:
-            ``tuple[str, ...]`` of non-fatal startup warnings (empty when clean).
+        On startup failure, MCP resources are rolled back and the engine remains
+        ``created`` so ``start()`` can be retried. Returns non-fatal warnings.
         """
         async with self._lifecycle_lock:
             if self._state == contracts.EngineState.TERMINATED:
@@ -546,15 +261,7 @@ class Engine:
             return (*sandbox_warnings, *perm_warnings, *memory_warnings, *mcp_warnings)
 
     async def shutdown(self) -> None:
-        """Close every remaining active session owned by this Engine, then shut down MCP.
-
-        Idempotent and safe to call on application exit even if some sessions
-        were already closed individually. Releases owned session tasks/clients
-        and shared MCP connections; ``terminated`` is terminal (use a new
-        :class:`Engine` to start again). All previously returned
-        :class:`Session` handles become inert closed tombstones and are
-        detached from this engine; frontends should drop those references.
-        """
+        """Close all tracked sessions and shared services. Idempotent and terminal."""
         self._state = contracts.EngineState.TERMINATED
         async with self._lifecycle_lock:
             if self._shutdown_complete:
@@ -585,12 +292,7 @@ class Engine:
 
     @property
     def config(self) -> contracts.RuntimeOutput:
-        """Return a snapshot of the active core runtime configuration.
-
-        Returns:
-            ``contracts.RuntimeOutput`` with ``default_connection`` ("" if none)
-            and ``compact_at_percent``.
-        """
+        """Return a snapshot of the active core runtime configuration."""
         config = self._config_store.config
         return contracts.RuntimeOutput(
             default_connection=config.default_connection,
@@ -599,12 +301,7 @@ class Engine:
 
     @property
     def config_dir(self) -> str:
-        """Directory holding ``config.json`` and sibling frontend configs.
-
-        ``<repo>/.on-harness`` during development, the platform user directory
-        in packaged builds, or the configured ``data_dir``. Returned as a string
-        at the public boundary.
-        """
+        """Directory holding ``config.json`` and sibling frontend configs."""
         return str(self._paths.root)
 
     @property
@@ -628,38 +325,30 @@ class Engine:
         compact_at_percent: int | None = None,
     ) -> None:
         """Update global runtime compaction threshold, persist, and sync live sessions."""
-        self._ensure_mutation_allowed(_LIVE_CONFIG_SCOPE, "update runtime configuration")
+        self._ensure_mutation_allowed(_MutationScope.LIVE, "update runtime configuration")
         self._config_store.update(compact_at_percent=compact_at_percent)
 
     # -- connections -----------------------------------------------------
 
-    def provider_presets(self) -> tuple[contracts.ProviderPresetOutput, ...]:
-        """Return built-in LLM provider presets for connection setup.
+    def _require_connection(self, connection_name: str) -> _config.ConnectionInternal:
+        self._require_running()
+        conn = _config.find_connection(self._config_store.config.connections, connection_name)
+        if conn is None:
+            raise ValueError(f"unknown connection '{connection_name}'")
+        return conn
 
-        Returns:
-            ``tuple[contracts.ProviderPresetOutput, ...]`` with ``provider`` ("opencode" |
-            "deepseek" | "openai" | "custom"), ``provider_label``, ``base_url``
-            ("" for OpenAI default / Custom), and ``model_hint``.
-        """
-        return tuple(_provider_preset_view(preset) for preset in _config.PROVIDER_PRESETS)
+    def provider_presets(self) -> tuple[contracts.ProviderPresetOutput, ...]:
+        """Return built-in LLM provider presets (default ``base_url`` per preset)."""
+        return tuple(_projectors.provider_preset_view(p) for p in _config.PROVIDER_PRESETS)
 
     def connections(self) -> tuple[contracts.ConnectionOutput, ...]:
-        """Return all saved LLM connections in config order.
-
-        Secrets are never exposed in list views; ``has_api_key`` reports
-        whether a key is stored.
-
-        Returns:
-            ``tuple[contracts.ConnectionOutput, ...]`` with ``name``, ``provider``,
-            ``provider_label``, ``base_url``, ``has_api_key``, ``is_default``,
-            ``default_model``, and ``default_context_window``.
-        """
+        """Return saved LLM connections in config order (never exposing API keys)."""
         self._require_running()
         config = self._config_store.config
         default = config.default_connection_config
         default_name = default.name if default is not None else ""
         return tuple(
-            _connection_view(conn, is_default=conn.name == default_name)
+            _projectors.connection_view(conn, is_default=conn.name == default_name)
             for conn in config.connections
         )
 
@@ -671,7 +360,7 @@ class Engine:
         context_window: int | None = None,
     ) -> None:
         """Set one saved connection's default model and optional context window."""
-        self._ensure_mutation_allowed(_LIVE_CONFIG_SCOPE, "update connection default model")
+        self._ensure_mutation_allowed(_MutationScope.LIVE, "update connection default model")
         self._config_store.set_connection_default_model(
             connection_name,
             model,
@@ -684,18 +373,10 @@ class Engine:
         *,
         force: bool = False,
     ) -> tuple[contracts.ModelOptionOutput, ...]:
-        """Fetch available models for one saved connection using its stored key.
-
-        Secrets never leave ``on_core``. OpenCode Go responses are filtered to
-        tool-capable ``chat`` models; OpenAI, DeepSeek, and custom
-        OpenAI-compatible endpoints parse standard ``data[].id`` lists.
-        """
-        self._require_running()
-        conn = _config.find_connection(self._config_store.config.connections, connection_name)
-        if conn is None:
-            raise ValueError(f"unknown connection '{connection_name}'")
+        """Fetch available models for one saved connection using its stored key."""
+        conn = self._require_connection(connection_name)
         models = await _internal.list_connection_models(conn, force=force)
-        return tuple(_model_option_view(item) for item in models)
+        return tuple(_projectors.model_option_view(item) for item in models)
 
     async def get_connection_usage(
         self,
@@ -703,19 +384,10 @@ class Engine:
         *,
         force: bool = False,
     ) -> contracts.ConnectionUsageOutput | None:
-        """Fetch rolling quota usage for one saved connection when supported.
-
-        Currently supported for OpenCode Go (``/v1/usage``). Secrets never leave
-        ``on_core``.
-        """
-        self._require_running()
-        conn = _config.find_connection(self._config_store.config.connections, connection_name)
-        if conn is None:
-            raise ValueError(f"unknown connection '{connection_name}'")
+        """Fetch rolling quota usage for one saved connection when supported."""
+        conn = self._require_connection(connection_name)
         usage = await _internal.fetch_connection_usage(conn, force=force)
-        if usage is None:
-            return None
-        return _connection_usage_view(usage)
+        return None if usage is None else _projectors.connection_usage_view(usage)
 
     def save_connection(
         self,
@@ -724,80 +396,26 @@ class Engine:
         existing_name: str | None = None,
         set_default: bool = False,
     ) -> None:
-        """Add or update one saved connection, persist, and sync live sessions.
+        """Add or update a saved connection (see :class:`contracts.ConnectionInput`).
 
-        Allowed while conversations run: idle sessions rebind immediately;
-        busy sessions keep their current client for the active turn and switch
-        at the next safe boundary.
-        When editing an existing connection (``existing_name`` set), fields
-        omitted or set to ``None`` preserve their stored values; omitting
-        ``api_key`` or passing ``""``/``None`` also preserves the stored key.
-
-        Args:
-            connection: :class:`contracts.ConnectionInput` or dict describing the
-                connection::
-
-                {
-                    "name": str,            # Required, unique
-                    "provider": str,        # Optional: opencode|deepseek|openai|custom
-                    "base_url": str,        # Optional ("" for OpenAI default)
-                    "api_key": str,         # Required for new/keyless; optional on edit
-                    "default_model": str,   # Optional (preserved on edit when omitted/None)
-                    "default_context_window": int,  # Optional (default 300_000)
-                }
-                On edit, omitted or ``None`` fields keep their stored values.
-                Unknown fields raise ``ValueError``.
-
-            existing_name: Existing connection name when editing or renaming
-                (``None`` to add).
-            set_default: Also mark this connection as the default.
-
-        Raises:
-            ValueError: If the connection spec is invalid, unknown fields are
-                supplied, or a name conflicts.
-            RuntimeError: If the engine is terminated.
-
-        Returns:
-            ``None``. Read the updated list from :meth:`connections`.
+        When ``existing_name`` is set, omitted/``None`` fields and blank ``api_key``
+        keep their stored values. Busy sessions switch at the next safe boundary.
         """
-        self._ensure_mutation_allowed(_LIVE_CONFIG_SCOPE, "update connections")
+        self._ensure_mutation_allowed(_MutationScope.LIVE, "update connections")
         self._config_store.save_connection(
-            _spec_mapping(connection, omit_none=existing_name is not None),
+            _projectors.spec_mapping(connection, omit_none=existing_name is not None),
             existing_name=existing_name,
             set_default=set_default,
         )
 
     def delete_connection(self, connection_name: str) -> None:
-        """Delete one saved connection, persist, and sync live sessions.
-
-        Sessions pinned to the deleted connection fall back to the new default.
-        Allowed while conversations run: busy sessions switch at their next
-        safe boundary.
-
-        Raises:
-            ValueError: If ``connection_name`` does not exist.
-            RuntimeError: If the engine is terminated.
-
-        Returns:
-            ``None``. Read the updated list from :meth:`connections`.
-        """
-        self._ensure_mutation_allowed(_LIVE_CONFIG_SCOPE, "delete connections")
+        """Delete a saved connection; pinned sessions fall back to the new default."""
+        self._ensure_mutation_allowed(_MutationScope.LIVE, "delete connections")
         self._config_store.delete_connection(connection_name)
 
     def set_default_connection(self, connection_name: str) -> None:
-        """Set one saved connection as the default for new conversations.
-
-        Allowed while conversations run: busy sessions switch at their next
-        safe boundary.
-
-        Raises:
-            ValueError: If ``connection_name`` does not exist.
-            RuntimeError: If the engine is terminated.
-
-        Returns:
-            ``None``. Read the updated list from :meth:`connections`.
-        """
-        self._ensure_mutation_allowed(_LIVE_CONFIG_SCOPE, "change default connection")
+        """Mark one saved connection as the default for new conversations."""
+        self._ensure_mutation_allowed(_MutationScope.LIVE, "change default connection")
         self._config_store.set_default_connection(connection_name)
 
     # -- sessions & persistence ------------------------------------------
@@ -837,14 +455,10 @@ class Engine:
         model: str | None = None,
         context_window: int | None = None,
     ) -> Session:
-        """Create a new ``created`` primary :class:`Session`.
-
-        Optionally binds an ephemeral ``connection``, ``model``, and
-        ``context_window`` exclusively to this session without persisting them.
-        """
+        """Create a new ``created`` primary :class:`Session` with optional ephemeral overrides."""
         self._require_running()
         ephemeral = (
-            _config.validate_connection_spec(_spec_mapping(connection))
+            _config.validate_connection_spec(_projectors.spec_mapping(connection))
             if connection is not None
             else None
         )
@@ -859,23 +473,11 @@ class Engine:
         )
 
     def restore_sessions(self) -> contracts.RestoreSessionsOutput:
-        """Load and restore all persisted sessions from disk in creation order.
+        """Load persisted sessions newest-first; skip corrupt records with warnings.
 
-        Corrupt or unsupported records are skipped with a warning and left
-        untouched on disk. If a non-closed :class:`Session` with the same
-        ``session_id`` is already tracked by this ``Engine``, that live
-        instance is reused instead of creating a duplicate handle. When a
-        saved session's original workspace no longer exists, the session keeps
-        its original path, is clamped to ``plan`` mode, and emits a warning.
-        Newly restored sessions are in ``created`` state until
-        ``await session.start(...)`` is called.
-
-        Returns:
-            :class:`contracts.RestoreSessionsOutput` containing:
-            - ``sessions``: ``tuple[contracts.RestoredSessionOutput, ...]`` ordered
-              most recently created first, each pairing a live ``Session``
-              handle with the host ``metadata`` passed to :meth:`save_session`.
-            - ``warnings``: ``tuple[str, ...]`` of non-fatal restore notices.
+        Reuses already-tracked live handles. Sessions whose workspace no longer
+        exists keep their original path, are clamped to ``plan`` mode, and emit
+        a warning.
         """
         self._require_running()
         warnings: list[str] = []
@@ -891,11 +493,10 @@ class Engine:
 
             existing = self._sessions.get(session_id)
             if existing is not None:
-                sessions.append(_restored_session_view(existing, metadata))
+                sessions.append(_projectors.restored_session_view(existing, metadata))
                 continue
 
-            workspace_missing = not workspace.is_dir()
-            if workspace_missing:
+            if not workspace.is_dir():
                 warnings.append(
                     f"Workspace for saved session {session_id} is "
                     f"missing ({workspace}); opened as read-only archive."
@@ -904,22 +505,22 @@ class Engine:
             try:
                 state = _session.decode_archive(archive)
                 state = replace(state, workspace=Path(workspace).expanduser())
-                runtime = self._create_session_orchestrator(state)
-                session = self._wrap(runtime)
+                session = self._wrap(self._create_session_orchestrator(state))
             except Exception as exc:  # noqa: BLE001 - skip one bad archive
                 warnings.append(
                     f"Could not restore session {session_id}: {type(exc).__name__}: {exc}"
                 )
                 continue
-            sessions.append(_restored_session_view(session, metadata))
+            sessions.append(_projectors.restored_session_view(session, metadata))
 
-        return _restore_result_view(sessions, warnings)
+        return _projectors.restore_result_view(sessions, warnings)
 
     def projects(self) -> tuple[contracts.ProjectOutput, ...]:
         """Return tracked project directories managed by this ``Engine``."""
         self._require_running()
         return tuple(
-            _project_view(path) for path in _projects.load_projects(self._paths.projects_path)
+            _projectors.project_view(path)
+            for path in _projects.load_projects(self._paths.projects_path)
         )
 
     def add_project(self, path: str | Path) -> contracts.ProjectOutput:
@@ -927,7 +528,7 @@ class Engine:
         self._require_running()
         key = _persistence.normalize_project_path(path)
         _projects.add_project(self._paths.projects_path, key)
-        return _project_view(key)
+        return _projectors.project_view(key)
 
     def remove_project(
         self,
@@ -935,13 +536,10 @@ class Engine:
         *,
         delete_sessions: bool = False,
     ) -> None:
-        """Unregister a project directory from ``projects.json``.
+        """Unregister a project directory from ``projects.json`` without touching project files.
 
-        Never touches files inside the project directory on disk. When
-        ``delete_sessions=True``, refuses if any live session for that project
-        is currently busy, then removes all persisted records for that project
-        before unregistering it. Callers remain responsible for closing live
-        ``Session`` handles they hold.
+        With ``delete_sessions=True``, refuses if any live session for that
+        project is busy, then deletes its persisted session records first.
         """
         self._require_running()
         target = _persistence.normalize_project_path(path)
@@ -970,25 +568,7 @@ class Engine:
         session: Session | str,
         metadata: Mapping[str, object] | None = None,
     ) -> None:
-        """Atomically persist one tracked idle primary session.
-
-        Sessions are discovered directly from disk in most-recently-created
-        order (using each record's preserved ``created_at`` timestamp), so
-        there is no shared ``index.json`` file to drift or corrupt.
-
-        Args:
-            session: A live primary :class:`Session` owned by this ``Engine``,
-                or its ``session_id`` string.
-            metadata: Optional JSON-serializable dict owned by the frontend
-                (for example transcript, title, timestamps), returned verbatim
-                by :meth:`restore_sessions`.
-
-        Raises:
-            ValueError: If ``session`` does not belong to an active session
-                owned by this ``Engine`` (including closed sessions).
-            RuntimeError: If the engine is terminated, the session is busy, or
-                ``metadata`` cannot be serialized.
-        """
+        """Atomically persist one tracked idle primary session and opaque frontend ``metadata``."""
         self._require_running()
         live = self._require_live_session(session)
         if live.busy:
@@ -1007,20 +587,7 @@ class Engine:
             _logger.warning("Could not register project %s in projects.json: %s", workspace, exc)
 
     def delete_session(self, session_id: str) -> None:
-        """Delete one persisted session from disk.
-
-        Refuses deletion while a tracked live session is actively running a
-        turn. Missing record files are ignored. Deleting does not close or
-        detach a live :class:`Session`; callers that own one should close it
-        separately.
-
-        Args:
-            session_id: Persisted session id string.
-
-        Raises:
-            RuntimeError: If the engine is terminated or the live session is
-                busy.
-        """
+        """Delete a persisted session record unless its tracked live session is busy."""
         self._require_running()
         live = self._sessions.get(session_id)
         if live is not None and live.busy:
@@ -1031,7 +598,7 @@ class Engine:
         """Resolve a Session handle or id to this Engine's tracked live handle."""
         if isinstance(session, Session):
             live = self._sessions.get(session.session_id)
-            if live is not session:
+            if live is None or live is not session:
                 raise ValueError(f"Unknown session: {session.session_id!r}")
             return live
         live = self._sessions.get(session)
@@ -1042,18 +609,12 @@ class Engine:
     # -- permissions -----------------------------------------------------
 
     def permissions(self) -> contracts.PermissionsOutput:
-        """Return configured shell command rules from ``permissions.json`` or memory.
-
-        Returns:
-            ``contracts.PermissionsOutput`` with ``exists``, ``is_default``,
-            ``shell_rules`` / ``default_shell_rules`` (``contracts.ShellRules``
-            with ``deny`` and ``confirm`` tuples), and ``warnings``.
-        """
+        """Return configured shell command rules from ``permissions.json`` or memory."""
         self._require_running()
         exists, is_default, shell_rules, defaults, warnings = (
             _permissions_store.read_permissions_shell(self._paths.permissions_path)
         )
-        return _permissions_view(
+        return _projectors.permissions_view(
             path=self.permissions_config_path,
             exists=exists,
             is_default=is_default,
@@ -1066,65 +627,27 @@ class Engine:
         self,
         shell_rules: contracts.ShellRules | Mapping[str, Sequence[str]],
     ) -> None:
-        """Validate and save shell command rules (persisted or in-memory).
+        """Validate and save shell command rules (see :class:`contracts.ShellRules`).
 
-        Allowed while conversations run: the next tool authorization reads the
-        updated rules. Temporary approvals stored on a session are session-owned:
-        saving global rules does not clear them, but any new DENY/CONFIRM rule
-        takes precedence over them.
-
-        Args:
-            shell_rules: :class:`contracts.ShellRules` or mapping with optional
-                ``"deny"`` and ``"confirm"`` keys, each holding a sequence of
-                rule strings.
-
-        Raises:
-            ValueError: If a rule or the mapping shape is invalid, or if the
-                existing ``permissions.json`` cannot be parsed. The file is
-                left as it was.
-            RuntimeError: If the engine is terminated.
-
-        Returns:
-            ``None``. Read the normalized result from :meth:`permissions`.
+        Raises ``ValueError`` without overwriting if rules are invalid or the
+        existing ``permissions.json`` cannot be parsed.
         """
-        self._ensure_mutation_allowed(_LIVE_RULES_SCOPE, "update permissions")
+        self._ensure_mutation_allowed(_MutationScope.LIVE, "update permissions")
         _permissions_store.save_permissions_shell(
             self._paths.permissions_path,
-            _spec_mapping(shell_rules),  # type: ignore[arg-type]
+            _projectors.shell_rules_mapping(shell_rules),
         )
         self._emit_change(contracts.SettingsDomain.PERMISSIONS)
 
     def reset_permissions(self) -> None:
-        """Reset shell permission rules to built-in defaults.
-
-        Allowed while conversations run; the next tool authorization reads the
-        reset rules. This resets global rules only. Temporary approvals already
-        stored on a live session are session-owned and are not cleared here.
-
-        Raises:
-            RuntimeError: If the engine is terminated.
-
-        Returns:
-            ``None``. Read the reset result from :meth:`permissions`.
-        """
-        self._ensure_mutation_allowed(_LIVE_RULES_SCOPE, "reset permissions")
+        """Reset global shell permission rules to built-in defaults."""
+        self._ensure_mutation_allowed(_MutationScope.LIVE, "reset permissions")
         _permissions_store.reset_permissions_shell(self._paths.permissions_path)
         self._emit_change(contracts.SettingsDomain.PERMISSIONS)
 
     def reload_permissions(self) -> tuple[str, ...]:
-        """Re-read ``permissions.json`` from disk and return any warnings.
-
-        Allowed while conversations run; future tool calls query the reloaded
-        rules. Temporary approvals already stored on a live session are
-        session-owned and are not cleared here.
-
-        Raises:
-            RuntimeError: If the engine is terminated.
-
-        Returns:
-            ``tuple[str, ...]`` of non-fatal parse warnings (empty when clean).
-        """
-        self._ensure_mutation_allowed(_LIVE_RULES_SCOPE, "reload permissions")
+        """Re-read ``permissions.json`` from disk and return non-fatal parse warnings."""
+        self._ensure_mutation_allowed(_MutationScope.LIVE, "reload permissions")
         warnings = _permissions_store.reload_permissions_file(self._paths.permissions_path)
         self._emit_change(contracts.SettingsDomain.PERMISSIONS)
         return warnings
@@ -1135,57 +658,22 @@ class Engine:
         *,
         shell_rules: contracts.ShellRules | Mapping[str, Sequence[str]] | None = None,
     ) -> contracts.ShellPermissionPreviewOutput:
-        """Evaluate one shell command across ``plan`` and ``build``.
-
-        Args:
-            shell_command: Shell command text to evaluate.
-            shell_rules: Optional draft rule mapping or :class:`contracts.ShellRules`
-                to preview without writing. When ``None``, the engine's active
-                rules are used.
-
-        Returns:
-            ``contracts.ShellPermissionPreviewOutput`` with ``plan`` and ``build``
-            fields, each a ``contracts.PermissionDecisionOutput`` carrying
-            ``action`` ("allow" | "confirm" | "deny"), ``stage`` (decision
-            branch), ``reason``, and ``rule_id``.
-
-            ``stage`` identifies which policy branch produced the decision so
-            UIs can present it without parsing ``rule_id``. Invalid draft rules
-            are ignored rather than raising.
-        """
+        """Evaluate ``shell_command`` across ``plan`` and ``build`` (ignoring invalid drafts)."""
         self._require_running()
-        draft = _spec_mapping(shell_rules) if shell_rules is not None else None
+        draft = _projectors.shell_rules_mapping(shell_rules) if shell_rules is not None else None
         raw = _permissions_store.preview_shell_permissions(
             self._paths.permissions_path,
             shell_command,
-            shell_rules=draft,  # type: ignore[arg-type]
+            shell_rules=draft,
         )
-        return _shell_preview_view(raw)
+        return _projectors.shell_preview_view(raw)
 
     def validate_shell_permission_rule(
         self,
         action: str,
         pattern: str,
     ) -> contracts.RuleValidationOutput:
-        """Validate one shell ``deny`` / ``confirm`` rule without writing.
-
-        Uses the same syntax and error messages as :meth:`save_permissions`,
-        so frontends can show inline feedback without reimplementing the rule
-        compiler.
-
-        Args:
-            action: Rule bucket, ``"deny"`` or ``"confirm"``.
-            pattern: Rule pattern text (wildcard phrase syntax).
-
-        Returns:
-            ``contracts.RuleValidationOutput`` with ``valid``, ``pattern`` (trimmed
-            pattern, "" when invalid), and ``error`` ("" when valid). Invalid
-            rules are returned instead of raising so callers can display the
-            error inline.
-
-        Raises:
-            RuntimeError: If the engine is not running or is terminated.
-        """
+        """Validate one shell ``deny`` / ``confirm`` rule without writing."""
         self._require_running()
         try:
             normalized = _permissions.validate_shell_pattern(action, pattern)
@@ -1199,27 +687,10 @@ class Engine:
         self,
         workspace: str | Path | None = None,
     ) -> tuple[contracts.SkillOutput, ...]:
-        """Return discovered user skills and, for a workspace, project skills.
-
-        Project skills override user skills with the same name; entries are
-        sorted by name. When ``workspace`` is omitted only user-level skills
-        are returned.
-
-        Args:
-            workspace: Optional absolute workspace path whose
-                ``.on-harness/skills`` directory should be included.
-
-        Raises:
-            RuntimeError: If the engine is not running or is terminated.
-            ValueError: If ``workspace`` is not an absolute path.
-
-        Returns:
-            ``tuple[contracts.SkillOutput, ...]`` with ``name``, ``description``,
-            and ``scope`` (``"user"`` or ``"project"``).
-        """
+        """Return user skills and (when ``workspace`` is given) overriding project skills."""
         self._require_running()
         return tuple(
-            _skill_view(info)
+            _projectors.skill_view(info)
             for info in _skills.entries(workspace, directory=self._paths.skills_dir)
         )
 
@@ -1227,26 +698,8 @@ class Engine:
         self,
         workspace: str | Path | None = None,
     ) -> tuple[str, ...]:
-        """Re-scan skill files from disk and return skipped-entry warnings.
-
-        Skill listing and the ``skill`` tool already read disk on demand; this
-        validates the current catalog (including an optional project root)
-        and reports malformed or unsafe skill entries without touching them.
-
-        Allowed while conversations run.
-
-        Args:
-            workspace: Optional absolute workspace path to include.
-
-        Raises:
-            RuntimeError: If the engine is not running or is terminated.
-            ValueError: If ``workspace`` is not an absolute path.
-
-        Returns:
-            ``tuple[str, ...]`` of non-fatal discovery warnings (empty when
-            clean).
-        """
-        self._ensure_mutation_allowed(_LIVE_SKILLS_SCOPE, "reload skills")
+        """Re-scan skill files from disk and return skipped-entry warnings."""
+        self._ensure_mutation_allowed(_MutationScope.LIVE, "reload skills")
         warnings = _skills.reload_skills(workspace, directory=self._paths.skills_dir)
         self._emit_change(contracts.SettingsDomain.SKILLS)
         return warnings
@@ -1257,30 +710,10 @@ class Engine:
         *,
         workspace: str | Path | None = None,
     ) -> None:
-        """Create or update one skill's ``SKILL.md``.
-
-        Allowed while conversations run; the new document is validated,
-        written atomically, and read by the next skill listing/tool call.
-        Bundled files already inside the skill directory are preserved.
-
-        Args:
-            spec: Skill fields with required ``name``, ``description``, and
-                ``body`` plus optional ``scope`` (``"user"`` default or
-                ``"project"``). ``workspace`` is required for the project
-                scope.
-            workspace: Optional absolute workspace path for project skills.
-
-        Raises:
-            ValueError: For invalid/unsupported fields, invalid scope, a
-                missing project workspace, or unsafe skill paths.
-            RuntimeError: If the engine is not running or is terminated.
-
-        Returns:
-            ``None``. Read the normalized list from :meth:`skills`.
-        """
-        self._ensure_mutation_allowed(_LIVE_SKILLS_SCOPE, "change skills")
+        """Create or update a skill's ``SKILL.md`` (preserving bundled files)."""
+        self._ensure_mutation_allowed(_MutationScope.LIVE, "change skills")
         _skills.save_skill(
-            _spec_mapping(spec),
+            _projectors.spec_mapping(spec),
             workspace=workspace,
             directory=self._paths.skills_dir,
         )
@@ -1293,26 +726,8 @@ class Engine:
         scope: str = "user",
         workspace: str | Path | None = None,
     ) -> None:
-        """Delete one skill directory from the selected scope.
-
-        Allowed while conversations run; the skill disappears from subsequent
-        listings and skill-tool lookups. Bundled files in that skill directory
-        are removed with ``SKILL.md``.
-
-        Args:
-            name: Exact skill identifier.
-            scope: ``"user"`` (default) or ``"project"``.
-            workspace: Optional absolute workspace path for project skills.
-
-        Raises:
-            ValueError: If the skill is unknown or the scope/workspace is
-                invalid.
-            RuntimeError: If the engine is not running or is terminated.
-
-        Returns:
-            ``None``. Read the updated list from :meth:`skills`.
-        """
-        self._ensure_mutation_allowed(_LIVE_SKILLS_SCOPE, "delete skills")
+        """Delete one skill directory from the selected scope."""
+        self._ensure_mutation_allowed(_MutationScope.LIVE, "delete skills")
         _skills.delete_skill(
             name,
             scope=scope,
@@ -1322,13 +737,14 @@ class Engine:
         self._emit_change(contracts.SettingsDomain.SKILLS)
 
     # -- memories --------------------------------------------------------
+    # Note: create/update/delete emit SettingsDomain.MEMORIES automatically via
+    # ``_memory.subscribe_changes`` rather than calling ``_emit_change`` here.
 
     def _memory_workspaces(
         self,
         workspace: str | Path | None = None,
         workspaces: Sequence[str | Path] = (),
     ) -> tuple[str | Path, ...]:
-        """Collect project roots from caller args plus live tracked sessions."""
         roots: list[str | Path] = []
         if workspace is not None:
             roots.append(workspace)
@@ -1343,25 +759,10 @@ class Engine:
         *,
         workspaces: Sequence[str | Path] = (),
     ) -> tuple[contracts.MemoryOutput, ...]:
-        """Return persisted memories, newest update first.
-
-        User memories live under the engine data dir's ``memories/``; project
-        memories live under each project's ``<workspace>/.on-harness/memories/``.
-        When ``workspace`` / ``workspaces`` are provided, those project folders
-        are included alongside live sessions' workspaces.
-
-        Returns:
-            ``tuple[contracts.MemoryOutput, ...]`` in newest-update-first order
-            (fields: ``id``, ``content``, ``scope``, ``project``, ``kind``,
-            ``tags``, ``pinned``, ``source``, ``source_session_id``,
-            ``created_at``, ``updated_at``).
-
-        Raises:
-            RuntimeError: If the engine is not running or is terminated.
-        """
+        """Return persisted memories, newest update first."""
         self._require_running()
         return tuple(
-            _memory_view(entry)
+            _projectors.memory_view(entry)
             for entry in _memory.entries(
                 self._paths.memories_dir,
                 workspaces=self._memory_workspaces(workspace, workspaces),
@@ -1374,20 +775,8 @@ class Engine:
         *,
         workspaces: Sequence[str | Path] = (),
     ) -> tuple[str, ...]:
-        """Re-read memory records from disk and return non-fatal load warnings.
-
-        Allowed while conversations run; existing sessions keep their
-        session-start system prompt snapshot for prompt caching and see
-        reloaded records via ``memory_search``. Invalid or newer-schema files
-        are skipped and reported as warnings without modifying them.
-
-        Raises:
-            RuntimeError: If the engine is not running or is terminated.
-
-        Returns:
-            ``tuple[str, ...]`` of non-fatal load warnings (empty when clean).
-        """
-        self._ensure_mutation_allowed(_LIVE_MEMORY_SCOPE, "reload memories")
+        """Re-read memory records from disk and return non-fatal load warnings."""
+        self._ensure_mutation_allowed(_MutationScope.LIVE, "reload memories")
         warnings = _memory.load_warnings(
             self._paths.memories_dir,
             workspaces=self._memory_workspaces(workspace, workspaces),
@@ -1403,42 +792,9 @@ class Engine:
         workspace: str | Path | None = None,
         workspaces: Sequence[str | Path] = (),
     ) -> contracts.MemoryOutput:
-        """Create or partially update one user-authored memory.
-
-        User-scoped memories are stored under ``memories/`` in the engine data
-        dir; project-scoped memories are stored under
-        ``<project>/.on-harness/memories/``.
-
-        Args:
-            spec: Memory fields. On create:
-
-                {
-                    "content": str,   # Required, normalized to one line
-                    "scope": str,     # Optional, "user" (default) | "project"
-                    "project": str,   # Required absolute path when scope="project"
-                    "kind": str,      # Optional, default "fact"
-                    "tags": Sequence[str],  # Optional, normalized lowercase
-                    "pinned": bool,   # Optional, default False
-                }
-
-                On update, any subset of ``content``, ``kind``, ``tags``,
-                ``pinned``. ``id``, scope, project, source, session id, and
-                timestamps are never accepted on update.
-            memory_id: Existing memory ID to edit; ``None`` creates a new
-                manual memory.
-            workspace: Optional project root to search when updating by ID.
-            workspaces: Optional additional project roots to search on update.
-
-        Raises:
-            ValueError: If fields are unsupported, invalid, duplicated, the
-                storage limit is reached, or ``memory_id`` is unknown.
-            RuntimeError: If the engine is not running or is terminated.
-
-        Returns:
-            ``contracts.MemoryOutput`` for the created or updated memory.
-        """
-        self._ensure_mutation_allowed(_LIVE_MEMORY_SCOPE, "change memories")
-        payload = _spec_mapping(spec, omit_none=memory_id is not None)
+        """Create (``memory_id=None``) or partially update a manual memory."""
+        self._ensure_mutation_allowed(_MutationScope.LIVE, "change memories")
+        payload = _projectors.spec_mapping(spec, omit_none=memory_id is not None)
         if memory_id is None:
             entry = _memory.create_manual(self._paths.memories_dir, payload)
         else:
@@ -1448,7 +804,7 @@ class Engine:
                 payload,
                 workspaces=self._memory_workspaces(workspace, workspaces),
             )
-        return _memory_view(entry)
+        return _projectors.memory_view(entry)
 
     def delete_memory(
         self,
@@ -1457,26 +813,8 @@ class Engine:
         workspace: str | Path | None = None,
         workspaces: Sequence[str | Path] = (),
     ) -> None:
-        """Delete one long-term memory permanently.
-
-        Allowed while conversations run; existing sessions keep their
-        session-start system prompt snapshot for prompt caching and stop seeing
-        deleted records in ``memory_search``. Already-recorded conversation
-        history and archives are not rewritten.
-
-        Args:
-            memory_id: Existing memory ID.
-            workspace: Optional project root to search.
-            workspaces: Optional additional project roots to search.
-
-        Raises:
-            ValueError: If ``memory_id`` is invalid or unknown.
-            RuntimeError: If the engine is not running or is terminated.
-
-        Returns:
-            ``None``.
-        """
-        self._ensure_mutation_allowed(_LIVE_MEMORY_SCOPE, "delete memories")
+        """Delete one long-term memory permanently."""
+        self._ensure_mutation_allowed(_MutationScope.LIVE, "delete memories")
         _memory.delete(
             self._paths.memories_dir,
             memory_id,
@@ -1485,20 +823,22 @@ class Engine:
 
     # -- MCP -------------------------------------------------------------
 
-    def mcp_servers(self) -> tuple[contracts.McpServerOutput, ...]:
-        """Return configured MCP servers merged with their live runtime status.
+    async def _run_mcp_mutation(
+        self,
+        action: str,
+        operation: Callable[[], Awaitable[tuple[str, ...]]],
+    ) -> tuple[str, ...]:
+        self._ensure_mutation_allowed(_MutationScope.IDLE, action)
+        warnings = await operation()
+        self._emit_change(contracts.SettingsDomain.MCP)
+        return warnings
 
-        Returns:
-            ``tuple[contracts.McpServerOutput, ...]`` in config order, with fields
-            ``name``, ``transport``, ``command``, ``args``, ``env``, ``cwd``,
-            ``url``, ``headers``, ``enabled``, ``timeout_s``,
-            ``state`` (connected|connecting|disabled|error), ``tools``, and
-            ``error``.
-        """
+    def mcp_servers(self) -> tuple[contracts.McpServerOutput, ...]:
+        """Return configured MCP servers merged with their live runtime status."""
         self._require_running()
         status_by_name = {st.name: st for st in self._mcp.statuses()}
         return tuple(
-            _mcp_server_view(cfg, status_by_name.get(cfg.name))
+            _projectors.mcp_server_view(cfg, status_by_name.get(cfg.name))
             for cfg in self._mcp.configs()
         )
 
@@ -1508,93 +848,30 @@ class Engine:
         *,
         existing_name: str | None = None,
     ) -> tuple[str, ...]:
-        """Validate, persist, and reload one MCP server configuration.
-
-        Refuses changes while any owned session is actively running a turn.
-
-        Args:
-            server: Dict describing the server::
-
-                {
-                    "name": str,                          # Required, unique
-                    "transport": str,                     # "stdio" | "streamable_http" | "sse"
-                    "command": str,                       # Required for stdio
-                    "args": Sequence[str],                # Optional (stdio)
-                    "env": Mapping | Sequence[pair],      # Optional (stdio)
-                    "cwd": str | None,                    # Optional (stdio)
-                    "url": str,                           # Required for HTTP/SSE
-                    "headers": Mapping | Sequence[pair],  # Optional (HTTP/SSE)
-                    "enabled": bool,                      # Default True
-                    "timeout_s": float,                   # Default 60.0
-                }
-                Unknown fields raise ``ValueError``.
-
-            existing_name: Existing server name when editing or renaming.
-
-        Raises:
-            ValueError: If the server spec is invalid, unknown fields are
-                supplied, or a name conflicts/does not exist.
-            RuntimeError: If the engine is terminated or a conversation is busy.
-
-        Returns:
-            ``tuple[str, ...]`` of non-fatal reload warnings (empty when clean).
-        """
-        self._ensure_mutation_allowed(_SERVICE_IDLE_SCOPE, "change MCP servers")
-        warnings = await self._mcp.save_server_spec(
-            _spec_mapping(server), existing_name=existing_name
+        """Validate, persist, and reload one MCP server while all sessions are idle."""
+        payload = _projectors.spec_mapping(server)
+        return await self._run_mcp_mutation(
+            "change MCP servers",
+            lambda: self._mcp.save_server_spec(payload, existing_name=existing_name),
         )
-        self._emit_change(contracts.SettingsDomain.MCP)
-        return warnings
 
     async def set_mcp_server_enabled(self, server_name: str, enabled: bool) -> tuple[str, ...]:
-        """Set one configured MCP server's enabled flag and reload connections.
-
-        Refuses changes while any owned session is actively running a turn.
-
-        Raises:
-            ValueError: If ``server_name`` does not exist.
-            RuntimeError: If the engine is terminated or a conversation is busy.
-
-        Returns:
-            ``tuple[str, ...]`` of non-fatal reload warnings (empty when clean).
-        """
-        self._ensure_mutation_allowed(_SERVICE_IDLE_SCOPE, "change MCP servers")
-        warnings = await self._mcp.toggle_server(server_name, enabled)
-        self._emit_change(contracts.SettingsDomain.MCP)
-        return warnings
+        """Toggle one MCP server's enabled flag and reload while all sessions are idle."""
+        return await self._run_mcp_mutation(
+            "change MCP servers",
+            lambda: self._mcp.toggle_server(server_name, enabled),
+        )
 
     async def delete_mcp_server(self, server_name: str) -> tuple[str, ...]:
-        """Delete a configured MCP server from ``mcp.json`` and reload connections.
-
-        Refuses changes while any owned session is actively running a turn.
-
-        Raises:
-            ValueError: If ``server_name`` does not exist.
-            RuntimeError: If the engine is terminated or a conversation is busy.
-
-        Returns:
-            ``tuple[str, ...]`` of non-fatal reload warnings (empty when clean).
-        """
-        self._ensure_mutation_allowed(_SERVICE_IDLE_SCOPE, "change MCP servers")
-        warnings = await self._mcp.delete_server(server_name)
-        self._emit_change(contracts.SettingsDomain.MCP)
-        return warnings
+        """Delete one MCP server from ``mcp.json`` and reload while all sessions are idle."""
+        return await self._run_mcp_mutation(
+            "change MCP servers",
+            lambda: self._mcp.delete_server(server_name),
+        )
 
     async def reload_mcp(self) -> tuple[str, ...]:
-        """Re-read ``mcp.json`` from disk and reconnect all enabled servers.
-
-        Refuses changes while any owned session is actively running a turn.
-
-        Raises:
-            RuntimeError: If the engine is terminated or a conversation is busy.
-
-        Returns:
-            ``tuple[str, ...]`` of non-fatal reload warnings (empty when clean).
-        """
-        self._ensure_mutation_allowed(_SERVICE_IDLE_SCOPE, "reload MCP servers")
-        warnings = await self._mcp.reload()
-        self._emit_change(contracts.SettingsDomain.MCP)
-        return warnings
+        """Re-read ``mcp.json`` and reconnect enabled servers while all sessions are idle."""
+        return await self._run_mcp_mutation("reload MCP servers", self._mcp.reload)
 
     # -- hooks -----------------------------------------------------------
 
@@ -1603,20 +880,9 @@ class Engine:
             raise RuntimeError("Engine is terminated")
 
     def hook_events(self) -> tuple[contracts.HookEventOutput, ...]:
-        """Return the supported app-global hook events and their fields.
-
-        Safe to call in any lifecycle state.
-
-        Returns:
-            ``tuple[contracts.HookEventOutput, ...]`` with ``name``,
-            ``description``, ``veto`` (True when a truthy handler return
-            blocks), and ``fields`` (event dataclass field names).
-
-        Handler event classes live in ``on_core.events`` (for example
-        ``events.PreToolUseHookEvent`` for ``pre_tool_use``).
-        """
+        """Return supported app-global hook events and their field names in any state."""
         return tuple(
-            _hook_event_view(spec, event_fields)
+            _projectors.hook_event_view(spec, event_fields)
             for spec, event_fields in self._hooks.event_specs()
         )
 
@@ -1627,31 +893,11 @@ class Engine:
         *,
         prepend: bool = False,
     ) -> None:
-        """Register one app-global hook handler for ``event``.
+        """Register a sync or async app-global hook handler (allowed before ``shutdown``).
 
-        Handlers receive the frozen event object from ``on_core.events``
-        (e.g. ``events.PreToolUseHookEvent``) with ``session_id``,
-        ``parent_session_id`` (None for primary sessions, the parent session
-        id for child subagent sessions), and the fields listed by
-        :meth:`hook_events`. Handlers may be synchronous or async (awaitable
-        return values are awaited).
-
-        Ordering and results:
-          * notification events (``session_start``, ``session_stop``,
-            ``post_tool_use``, ``stop``): every handler runs in registration
-            order; return values are ignored.
-          * veto events (``pre_tool_use``, ``pre_compact``): the first truthy
-            return stops the chain and becomes the veto reason (return a
-            non-empty string).
-          * handler exceptions are recorded in :meth:`hook_errors` and never
-            break the agent; a veto event records/returns an error result.
-
-        Allowed in ``created`` and ``running``; raises ``RuntimeError`` after
-        ``shutdown()``. Unknown ``event`` raises ``ValueError``; a
-        non-callable ``handler`` raises ``TypeError``.
-
-        Returns:
-            ``None``.
+        Handlers receive frozen event objects from ``on_core.events``. Veto
+        events (``pre_tool_use``, ``pre_compact``) stop on the first truthy
+        return value; handler errors are isolated into :meth:`hook_errors`.
         """
         self._require_hook_mutable()
         self._hooks.register(event, handler, prepend=prepend)
@@ -1661,19 +907,10 @@ class Engine:
         event: str,
         handler: Callable[[events.HookEvent], object] | None = None,
     ) -> None:
-        """Remove one hook handler, or every handler for ``event`` when omitted.
-
-        Removing a handler that is not registered is a no-op. Allowed in
-        ``created`` and ``running``; raises ``RuntimeError`` after
-        ``shutdown()``. Unknown ``event`` raises ``ValueError``.
-        """
+        """Remove one hook handler, or all handlers for ``event`` when omitted."""
         self._require_hook_mutable()
         self._hooks.unregister(event, handler)
 
     def hook_errors(self) -> tuple[str, ...]:
-        """Return recorded hook-handler failures, oldest first.
-
-        Bounded: at most ``HOOK_ERROR_MAX`` most-recent entries are kept.
-        Safe to call in any lifecycle state.
-        """
+        """Return recorded hook-handler failures (oldest first, bounded by ``HOOK_ERROR_MAX``)."""
         return self._hooks.errors
