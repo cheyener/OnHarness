@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
 
 import flet as ft
+
+from on_core import contracts
 
 from ..formatting import truncate
 from .sidebar import _use_hover
@@ -23,7 +24,7 @@ from .theme import (
 def ChecklistTrigger(
     palette: Palette,
     *,
-    checklist: tuple[Any, ...],
+    checklist: tuple[contracts.ChecklistItemOutput, ...],
     expanded: bool,
     on_toggle: Callable[[], None],
     compact: bool = False,
@@ -31,9 +32,21 @@ def ChecklistTrigger(
     """Compact Checklist entry for the composer top-right utility slot."""
     hovered, hover = _use_hover()
     total = len(checklist)
-    completed = sum(1 for item in checklist if item.status == "completed")
-    active = next((item.content for item in checklist if item.status == "in_progress"), "")
-    pending = next((item.content for item in checklist if item.status == "pending"), "")
+    completed = sum(
+        1 for item in checklist if item.status == contracts.ChecklistStatus.COMPLETED
+    )
+    active = next(
+        (
+            item.content
+            for item in checklist
+            if item.status == contracts.ChecklistStatus.IN_PROGRESS
+        ),
+        "",
+    )
+    pending = next(
+        (item.content for item in checklist if item.status == contracts.ChecklistStatus.PENDING),
+        "",
+    )
     all_done = total > 0 and completed == total
     if active:
         summary = active
@@ -115,13 +128,15 @@ def ChecklistTrigger(
 def ChecklistPanel(
     palette: Palette,
     *,
-    checklist: tuple[Any, ...],
+    checklist: tuple[contracts.ChecklistItemOutput, ...],
     content_width: int = DEFAULT_CONTENT_WIDTH,
     on_close: Callable[[], None] | None = None,
 ):
     """Expanded read-only checklist card, right-aligned under the trigger."""
     total = len(checklist)
-    completed = sum(1 for item in checklist if item.status == "completed")
+    completed = sum(
+        1 for item in checklist if item.status == contracts.ChecklistStatus.COMPLETED
+    )
     all_done = total > 0 and completed == total
     rows: list[ft.Control] = []
     line_height = round(17 * palette.font_scale)
@@ -129,7 +144,7 @@ def ChecklistPanel(
     for index, item in enumerate(checklist):
         content = item.content
         status = item.status
-        if status == "completed":
+        if status == contracts.ChecklistStatus.COMPLETED:
             icon = ft.Icon(
                 ft.Icons.CHECK_CIRCLE_ROUNDED,
                 size=14,
@@ -138,7 +153,7 @@ def ChecklistPanel(
             text_color = palette.text_tertiary
             decoration: ft.TextDecoration | None = ft.TextDecoration.LINE_THROUGH
             weight = ft.FontWeight.W_400
-        elif status == "in_progress":
+        elif status == contracts.ChecklistStatus.IN_PROGRESS:
             icon = ft.Icon(
                 ft.Icons.RADIO_BUTTON_CHECKED_ROUNDED,
                 size=14,

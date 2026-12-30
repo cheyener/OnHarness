@@ -3,9 +3,39 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Literal
+from enum import StrEnum
 
-Page = Literal["chat", "settings"]
+from on_core import contracts
+
+
+class Page(StrEnum):
+    CHAT = "chat"
+    SETTINGS = "settings"
+
+
+class SettingsPanel(StrEnum):
+    GENERAL = "general"
+    CONNECTION = "connection"
+    RUNTIME = "runtime"
+    SKILLS = "skills"
+    MEMORY = "memory"
+    MCP = "mcp"
+    PERMISSIONS = "permissions"
+
+
+class SuggestionMode(StrEnum):
+    COMMAND = "command"
+    FILE = "file"
+
+
+class ActivityPhase(StrEnum):
+    THINKING = "thinking"
+    RESPONDING = "responding"
+    RUNNING_TOOLS = "running_tools"
+    RUNNING_AGENTS = "running_agents"
+    COMPACTING = "compacting"
+    AWAITING_CONFIRM = "awaiting_confirm"
+    AWAITING_ANSWER = "awaiting_answer"
 
 
 @dataclass(frozen=True)
@@ -19,7 +49,8 @@ class ActivitySnapshot:
 
     active: bool = False
     elapsed_seconds: int | None = None
-    phase: str = ""
+    phase: ActivityPhase = ActivityPhase.THINKING
+    phase_detail: str = ""
     waiting: bool = False
     agents_running: int = 0
     tool_calls: int = 0
@@ -83,8 +114,8 @@ class UiState:
     """Everything the chrome displays, derived from the live session."""
 
     busy: bool = False
-    page: Page = "chat"
-    settings_panel: str = ""
+    page: Page = Page.CHAT
+    settings_panel: SettingsPanel | str = ""
     sidebar_open: bool = False
     window_fullscreen: bool = False
     configured: bool = False
@@ -99,14 +130,14 @@ class UiState:
     connection_name: str = ""
     model_name: str = ""
     context_window: int = 300_000
-    connections: tuple[Any, ...] = ()
+    connections: tuple[contracts.ConnectionOutput, ...] = ()
     agent_names: tuple[str, ...] = ()
     agent_name: str = ""
     effort: str = ""
     web_search_enabled: bool = False
-    usage: Any | None = None
-    checklist: tuple[Any, ...] = ()
-    tasks: tuple[Any, ...] = ()
+    usage: contracts.ContextUsageOutput | None = None
+    checklist: tuple[contracts.ChecklistItemOutput, ...] = ()
+    tasks: tuple[contracts.TaskOutput, ...] = ()
     tasks_now: int = 0
     # Raw composer inputs waiting behind the running turn, in FIFO order.
     pending_inputs: tuple[str, ...] = ()
@@ -114,7 +145,7 @@ class UiState:
     title: str = "New conversation"
     projects: tuple[ProjectItem, ...] = ()
     sessions: tuple[SessionTab, ...] = ()
-    skills: tuple[Any, ...] = ()
+    skills: tuple[contracts.SkillOutput, ...] = ()
     memories: tuple[MemoryRow, ...] = ()
     memory_projects: tuple[str, ...] = ()
     user_skills_path: str = ""
@@ -124,11 +155,11 @@ class UiState:
     # Core settings-group availability snapshot (runtime_config/connections/
     # permissions/mcp_servers/memories); read-only, derived from core mutation
     # scopes.
-    capabilities: Any | None = None
-    mcp_servers: tuple[Any, ...] = ()
+    capabilities: contracts.SettingsCapabilitiesOutput | None = None
+    mcp_servers: tuple[contracts.McpServerOutput, ...] = ()
     mcp_config_path: str = ""
-    permissions: Any | None = None
-    sandbox: Any | None = None
+    permissions: contracts.PermissionsOutput | None = None
+    sandbox: contracts.SandboxStatusOutput | None = None
     sandbox_installing: bool = False
     sandbox_install_message: str = ""
 
@@ -146,6 +177,6 @@ class Suggestion:
 class Suggestions:
     """Active composer autocomplete for the trailing /command or @file token."""
 
-    mode: str  # "command" | "file"
+    mode: SuggestionMode
     token: str  # the trailing token being completed
     items: tuple[Suggestion, ...]

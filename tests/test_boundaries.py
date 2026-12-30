@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,8 +32,8 @@ def test_public_exports_are_minimal_and_resolve() -> None:
     assert set(on_core.__all__) == {
         "Engine",
         "Session",
+        "contracts",
         "events",
-        "views",
         "__version__",
     }
     for name in on_core.__all__:
@@ -81,15 +82,65 @@ def test_desktop_imports_only_on_core_root() -> None:
     assert offenders == []
 
 
-def test_desktop_ui_and_state_do_not_import_on_core() -> None:
+def test_desktop_ui_and_state_import_only_contracts() -> None:
+    """UI and state modules may import ``from on_core import contracts`` and nothing else."""
     offenders: list[str] = []
     for subdir in ("on_desktop/ui", "on_desktop/state"):
         for path in sorted((SRC / subdir).rglob("*.py")):
             if "__pycache__" in path.parts:
                 continue
-            for mod in _imported_modules(path):
-                if mod == "on_core" or mod.startswith("on_core."):
-                    offenders.append(f"{path.relative_to(ROOT)}: {mod}")
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name == "on_core" or alias.name.startswith("on_core."):
+                            offenders.append(f"{path.relative_to(ROOT)}: import {alias.name}")
+                elif isinstance(node, ast.ImportFrom):
+                    mod = node.module or ""
+                    if mod == "on_core":
+                        bad = [a.name for a in node.names if a.name != "contracts"]
+                        if bad:
+                            offenders.append(
+                                f"{path.relative_to(ROOT)}: from on_core import {', '.join(bad)}"
+                            )
+                    elif mod.startswith("on_core."):
+                        offenders.append(f"{path.relative_to(ROOT)}: from {mod}")
+    assert offenders == []
+
+
+def test_contracts_is_pure_stdlib() -> None:
+    """``on_core.contracts`` must import only stdlib at runtime."""
+    contracts_path = SRC / "on_core" / "contracts.py"
+    tree = ast.parse(contracts_path.read_text(encoding="utf-8"), filename=str(contracts_path))
+
+    def _is_type_checking_guard(node: ast.If) -> bool:
+        return isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING"
+
+    offenders: list[str] = []
+
+    def _visit(node: ast.AST) -> None:
+        if isinstance(node, ast.If) and _is_type_checking_guard(node):
+            for stmt in node.orelse:
+                _visit(stmt)
+            return
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".")[0]
+                if top not in sys.stdlib_module_names:
+                    offenders.append(f"import {alias.name}")
+            return
+        if isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                offenders.append(f"relative import level={node.level} module={node.module}")
+            else:
+                top = (node.module or "").split(".")[0]
+                if top not in sys.stdlib_module_names:
+                    offenders.append(f"from {node.module}")
+            return
+        for child in ast.iter_child_nodes(node):
+            _visit(child)
+
+    _visit(tree)
     assert offenders == []
 
 
@@ -102,3 +153,23 @@ def test_permissions_and_skills_stay_decoupled() -> None:
     skills_path = SRC / "on_core" / "_internal" / "state" / "skills.py"
     for mod in _imported_modules(skills_path):
         assert "tools" not in mod.split("."), mod
+
+
+def test_public_contract_enums_are_single_source_str_enums() -> None:
+    """Contract enums are native StrEnums and shared identically across core."""
+    import json
+
+    from on_core import contracts
+    from on_core._internal.state import constants, memory, skills, types
+
+    assert contracts.ApprovalMode.PLAN == "plan"
+    assert str(contracts.ApprovalMode.PLAN) == "plan"
+    assert json.dumps({"m": contracts.ApprovalMode.BUILD}) == '{"m": "build"}'
+    assert types.ApprovalMode is contracts.ApprovalMode
+    assert types.ToolPermission is contracts.PermissionAction
+    assert memory.MemoryScope is contracts.MemoryScope
+    assert memory.MemoryKind is contracts.MemoryKind
+    assert memory.MemorySource is contracts.MemorySource
+    assert skills.SKILL_SCOPE_USER is contracts.SkillScope.USER
+    assert skills.SKILL_SCOPE_PROJECT is contracts.SkillScope.PROJECT
+    assert constants.EFFORT_CHOICES == tuple(contracts.ReasoningEffort)

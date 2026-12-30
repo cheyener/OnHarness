@@ -16,6 +16,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from uuid import uuid4
 
+from on_core.contracts import ConfirmDecision
+
 from ...events import ToolCallSessionEvent, ToolResultSessionEvent
 from ..actions.tools import SessionToolView, Tool, ToolMode, spill_file_path
 from ..guards.hooks import HookDispatcher, PostToolUseHookEvent, PreToolUseHookEvent
@@ -28,8 +30,8 @@ from ..guards.permissions import (
 from ..input.messages import Messages, append_tool_result
 from ..primitives.persistence import sanitize_utf8_text
 from ..primitives.sandbox import sandbox_status
-from ..state.constants import PARALLEL_TOOL_MAX
-from ..state.types import ApprovalMode, ToolCall, ToolPermission
+from ..state.constants import PARALLEL_TOOL_MAX, format_tool_error, is_tool_error
+from ..state.types import ApprovalMode, PermissionStage, ToolCall, ToolPermission
 from . import session_store as store
 from .session_bridge import SessionBridge
 
@@ -221,7 +223,11 @@ async def process_one_tool_call(
     def emit_result(result: str) -> None:
         bridge.emit(
             ToolResultSessionEvent(
-                name=name, result=result, tool_call_id=tool_call_id, correlation_id=correlation_id
+                name=name,
+                result=result,
+                tool_call_id=tool_call_id,
+                correlation_id=correlation_id,
+                is_error=is_tool_error(result),
             )
         )
 
@@ -273,12 +279,7 @@ async def process_one_tool_call(
                     )
                 )
                 if veto:
-                    veto_text = str(veto)
-                    error = (
-                        veto_text
-                        if veto_text.startswith("Error:")
-                        else f"Error: {veto_text}"
-                    )
+                    error = format_tool_error(str(veto))
 
             if error is None:
                 error = await authorize_tool_call(
@@ -325,7 +326,14 @@ async def process_one_tool_call(
     return tool_call_id, result
 
 
-_DIRECT_DENY_STAGES = frozenset({"feature_gate", "mode_gate", "sandbox_gate", "workspace_gate"})
+_DIRECT_DENY_STAGES = frozenset(
+    {
+        PermissionStage.FEATURE_GATE,
+        PermissionStage.MODE_GATE,
+        PermissionStage.SANDBOX_GATE,
+        PermissionStage.WORKSPACE_GATE,
+    }
+)
 
 
 def _format_deny(tool_name: str, decision: PermissionDecision) -> str:
@@ -380,7 +388,7 @@ async def authorize_tool_call(
             )
         except Exception as exc:
             return f"Error: {type(exc).__name__}: {exc}"
-        if user_choice is True or user_choice == "allow_once":
+        if user_choice is True or user_choice == ConfirmDecision.ALLOW_ONCE:
             latest = _decide_current_permission(
                 session, tool, tool_args, approval_mode=approval_mode
             )
@@ -515,8 +523,7 @@ def validate_tool_args(
         except Exception as exc:  # noqa: BLE001 - validator bug becomes tool error
             return f"Error: {type(exc).__name__}: {exc}"
         if custom_error:
-            message = str(custom_error)
-            return message if message.startswith("Error:") else f"Error: {message}"
+            return format_tool_error(str(custom_error))
 
     # Validate declared absolute paths as-is; never rewrite them against cwd.
     path_args = tool.path_args

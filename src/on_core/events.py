@@ -18,7 +18,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import ClassVar
 
-from .views import ChecklistItemOutput, ChecklistStatus, ContextUsageOutput, TaskOutput
+from .contracts import ChecklistItemOutput, ChecklistStatus, ContextUsageOutput, TaskOutput
 
 __all__ = [
     "ChecklistUpdatedSessionEvent",
@@ -81,6 +81,7 @@ class ToolResultSessionEvent:
     result: str
     tool_call_id: str | None
     correlation_id: str | None = None
+    is_error: bool = False
     EVENT_NAME: ClassVar[str] = "tool_result"
 
 

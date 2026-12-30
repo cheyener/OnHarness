@@ -31,8 +31,8 @@ from flet.controls.page import KeyboardEvent, TaskFuture
 from on_core import (
     Engine,
     Session,
+    contracts,
     events,
-    views,
 )
 
 from .config import DesktopConfig, save_desktop_config
@@ -44,6 +44,7 @@ from .formatting import (
 )
 from .restore import RestoredSessionOutput
 from .state.transcript import (
+    StreamKind,
     Transcript,
     TranscriptStream,
     add_note,
@@ -54,12 +55,15 @@ from .state.transcript import (
 )
 from .state.transcript_codec import encode_transcript
 from .state.ui_state import (
+    ActivityPhase,
     ActivitySnapshot,
     MemoryRow,
     Page,
     ProjectItem,
     SessionTab,
+    SettingsPanel,
     Suggestion,
+    SuggestionMode,
     Suggestions,
     UiState,
 )
@@ -84,7 +88,7 @@ logger = logging.getLogger(__name__)
 _CLEAR_CONVERSATION_COMMAND = "/clear"
 _DELETE_SESSION_COMMAND = "/delete-session"
 _HOST_COMMANDS = (
-    views.CommandOutput(
+    contracts.CommandOutput(
         name="delete-session",
         path="delete-session",
         description="Delete this session and its saved record",
@@ -154,7 +158,8 @@ class _SessionEntry:
     activity_started: float | None = None
     activity_last_seconds: int | None = None
     work_finished_seconds: int | None = None
-    activity_phase: str = "Thinking"
+    activity_phase: ActivityPhase = ActivityPhase.THINKING
+    activity_phase_detail: str = ""
     activity_waiting: bool = False
     activity_agents: set[str] = field(default_factory=set)
     activity_tool_calls: int = 0
@@ -223,15 +228,11 @@ class DesktopHost:
                 pass
         self.composer_input: ft.TextField | None = None
         self._persist = bool(persist)
-        self._startup_warnings: list[str] = [
-            warning
-            for warning in startup_warnings
-            if warning and not warning.startswith("Shell sandbox ")
-        ]
+        self._startup_warnings: list[str] = [warning for warning in startup_warnings if warning]
 
         self._closing = False
-        self._page: Page = "chat"
-        self._settings_panel = ""
+        self._page: Page = Page.CHAT
+        self._settings_panel: SettingsPanel | str = ""
         self._sidebar_open = False
         self._fullscreen = False
         self._sandbox_installing = False
@@ -264,7 +265,7 @@ class DesktopHost:
             self.snapshot = self._snapshot()
 
     @property
-    def core_config(self) -> views.RuntimeOutput:
+    def core_config(self) -> contracts.RuntimeOutput:
         return self.engine.config
 
     @property
@@ -312,7 +313,7 @@ class DesktopHost:
         # high-frequency stream updates into the Settings page. Returning
         # to chat resyncs the active transcript in close_page/switch_session.
         if (
-            self._page == "chat"
+            self._page == Page.CHAT
             and entry.session.session_id == self._active_id
             and self._set_transcript is not None
         ):
@@ -562,7 +563,7 @@ class DesktopHost:
         )
 
     def _on_engine_change(self, domain: str) -> None:
-        if domain == "memories":
+        if domain == contracts.SettingsDomain.MEMORIES:
             self._invalidate_memory_cache()
 
     def _invalidate_memory_cache(self) -> None:
@@ -574,7 +575,7 @@ class DesktopHost:
         projects: Sequence[ProjectItem],
     ) -> tuple[tuple[MemoryRow, ...], tuple[str, ...]]:
         """Project memories when needed; reuse cache during hot chat refreshes."""
-        if self._memory_cache_dirty or self._page == "settings":
+        if self._memory_cache_dirty or self._page == Page.SETTINGS:
             memories = self._memory_rows()
             memory_projects = tuple(
                 dict.fromkeys(
@@ -663,7 +664,7 @@ class DesktopHost:
 
     def _push_live_progress(self, **changes: object) -> None:
         """Push chat activity/usage only while the chat page is visible."""
-        if self._page == "chat":
+        if self._page == Page.CHAT:
             self._push(**changes)
 
     def _refresh(self) -> None:
@@ -682,11 +683,16 @@ class DesktopHost:
         work_seconds = (
             entry.work_finished_seconds if entry.work_finished_seconds is not None else elapsed
         )
-        running = [item for item in entry.activity_running_tools.values() if item[0] != "subagent"]
+        running = [
+            item
+            for item in entry.activity_running_tools.values()
+            if item[0] != contracts.ToolName.SUBAGENT
+        ]
         return ActivitySnapshot(
             active=True,
             elapsed_seconds=elapsed,
             phase=entry.activity_phase,
+            phase_detail=entry.activity_phase_detail,
             waiting=entry.activity_waiting,
             agents_running=len(entry.activity_agents),
             tool_calls=entry.activity_tool_calls,
@@ -704,13 +710,18 @@ class DesktopHost:
         self,
         entry: _SessionEntry,
         *,
-        phase: str | None = None,
+        phase: ActivityPhase | None = None,
+        phase_detail: str | None = None,
         waiting: bool | None = None,
     ) -> None:
         if entry.activity_started is None:
             return
         if phase is not None:
             entry.activity_phase = phase
+            if phase_detail is None:
+                entry.activity_phase_detail = ""
+        if phase_detail is not None:
+            entry.activity_phase_detail = phase_detail
         if waiting is not None:
             entry.activity_waiting = waiting
         self._push_activity_for(entry)
@@ -720,10 +731,10 @@ class DesktopHost:
         if entry.session.session_id == self._active_id:
             self._push_live_progress(activity=self._activity_snapshot(entry))
 
-    def _text(self, entry: _SessionEntry, kind: str, delta: str) -> None:
+    def _text(self, entry: _SessionEntry, kind: StreamKind, delta: str) -> None:
         if entry.activity_started is not None:
             phase_changed = False
-            if kind == "answer" and delta.strip():
+            if kind == StreamKind.ANSWER and delta.strip():
                 # Freeze the process timer as soon as answer prose starts
                 # streaming; if a tool call follows, _on_tool resumes it.
                 if entry.work_finished_seconds is None:
@@ -731,15 +742,23 @@ class DesktopHost:
                         0, int(time.monotonic() - entry.activity_started)
                     )
                     phase_changed = True
-                if not entry.activity_waiting and entry.activity_phase != "Responding":
-                    entry.activity_phase = "Responding"
+                if (
+                    not entry.activity_waiting
+                    and entry.activity_phase != ActivityPhase.RESPONDING
+                ):
+                    entry.activity_phase = ActivityPhase.RESPONDING
+                    entry.activity_phase_detail = ""
                     phase_changed = True
-            elif kind == "thinking" and delta:
+            elif kind == StreamKind.THINKING and delta:
                 if entry.work_finished_seconds is not None:
                     entry.work_finished_seconds = None
                     phase_changed = True
-                if not entry.activity_waiting and entry.activity_phase != "Thinking":
-                    entry.activity_phase = "Thinking"
+                if (
+                    not entry.activity_waiting
+                    and entry.activity_phase != ActivityPhase.THINKING
+                ):
+                    entry.activity_phase = ActivityPhase.THINKING
+                    entry.activity_phase_detail = ""
                     phase_changed = True
             if phase_changed:
                 self._push_activity_for(entry)
@@ -769,15 +788,27 @@ class DesktopHost:
         """Route one typed session event to the per-kind UI handlers."""
         match event:
             case events.TextDeltaSessionEvent(text=text):
-                self._text(entry, "answer", text)
+                self._text(entry, StreamKind.ANSWER, text)
             case events.ThinkingDeltaSessionEvent(text=text):
-                self._text(entry, "thinking", text)
+                self._text(entry, StreamKind.THINKING, text)
             case events.ToolCallSessionEvent(name=name, args=args, tool_call_id=call_id):
                 self._on_tool(entry, name, args, call_id, event.correlation_id)
             case events.ToolStreamSessionEvent(name=name, arguments=arguments):
                 self._on_tool_stream(entry, name, arguments)
-            case events.ToolResultSessionEvent(name=name, result=result, tool_call_id=call_id):
-                self._on_tool_result(entry, name, result, call_id, event.correlation_id)
+            case events.ToolResultSessionEvent(
+                name=name,
+                result=result,
+                tool_call_id=call_id,
+                is_error=is_error,
+            ):
+                self._on_tool_result(
+                    entry,
+                    name,
+                    result,
+                    call_id,
+                    event.correlation_id,
+                    is_error=is_error,
+                )
             case events.NoticeSessionEvent(text=text):
                 self._event(entry, add_note, text)
             case events.UsageUpdatedSessionEvent(usage=usage):
@@ -794,7 +825,7 @@ class DesktopHost:
     def _on_checklist(
         self,
         entry: _SessionEntry,
-        checklist: tuple[views.ChecklistItemOutput, ...],
+        checklist: tuple[contracts.ChecklistItemOutput, ...],
     ) -> None:
         if entry.session.session_id != self._active_id:
             return
@@ -803,7 +834,7 @@ class DesktopHost:
     def _on_tasks(
         self,
         entry: _SessionEntry,
-        tasks: tuple[views.TaskOutput, ...],
+        tasks: tuple[contracts.TaskOutput, ...],
     ) -> None:
         if tasks:
             self._start_activity_ticker()
@@ -816,7 +847,7 @@ class DesktopHost:
     def _on_usage(
         self,
         entry: _SessionEntry,
-        usage: views.ContextUsageOutput,
+        usage: contracts.ContextUsageOutput,
     ) -> None:
         if entry.activity_started is not None:
             entry.activity_model_calls += 1
@@ -855,7 +886,7 @@ class DesktopHost:
             entry.activity_stream_path = ""
             entry.activity_stream_chars = 0
             key = correlation_id or tool_call_id or name
-            if name == "subagent":
+            if name == contracts.ToolName.SUBAGENT:
                 entry.activity_agent_calls += 1
                 entry.activity_agents.add(key)
             else:
@@ -865,7 +896,11 @@ class DesktopHost:
                 )
         self._update_activity(
             entry,
-            phase="Running agents" if name == "subagent" else "Running tools",
+            phase=(
+                ActivityPhase.RUNNING_AGENTS
+                if name == contracts.ToolName.SUBAGENT
+                else ActivityPhase.RUNNING_TOOLS
+            ),
             waiting=False,
         )
 
@@ -876,14 +911,19 @@ class DesktopHost:
         output: str,
         tool_call_id: str | None,
         correlation_id: str | None,
+        *,
+        is_error: bool = False,
     ) -> None:
         self._event(
             entry,
-            set_tool_result,
-            tool_call_id or "",
-            name,
-            output,
-            correlation_id,
+            lambda t: set_tool_result(
+                t,
+                tool_call_id or "",
+                name,
+                output,
+                correlation_id,
+                is_error=is_error,
+            ),
         )
         # A call that failed argument parsing never reached _on_tool, so clear
         # any streaming state here too.
@@ -891,7 +931,7 @@ class DesktopHost:
         entry.activity_stream_path = ""
         entry.activity_stream_chars = 0
         key = correlation_id or tool_call_id or name
-        if name == "subagent":
+        if name == contracts.ToolName.SUBAGENT:
             entry.activity_agents.discard(key)
         else:
             entry.activity_running_tools.pop(key, None)
@@ -899,9 +939,9 @@ class DesktopHost:
         self._update_activity(
             entry,
             phase=(
-                f"{remaining} agent{'s' if remaining != 1 else ''} running"
+                ActivityPhase.RUNNING_AGENTS
                 if remaining
-                else "Thinking"
+                else ActivityPhase.THINKING
             ),
             waiting=False,
         )
@@ -920,9 +960,7 @@ class DesktopHost:
         await self._center_window()
 
         self._startup_warnings.extend(
-            warning
-            for warning in await self.engine.start()
-            if not warning.startswith("Shell sandbox ")
+            await self.engine.start(include_sandbox_warning=False)
         )
 
         for session_id, entry in list(self._entries.items()):
@@ -1081,7 +1119,7 @@ class DesktopHost:
         if self._suggestions is not None and self._suggestions.items:
             self.pick_suggestion(self._suggestions.items[self._highlight].value)
             return
-        if self._page != "chat":
+        if self._page != Page.CHAT:
             self.close_page()
         entry = self.active
         if not entry.session.status().workspace_available:
@@ -1120,7 +1158,8 @@ class DesktopHost:
         entry.activity_tool_calls = 0
         entry.activity_agent_calls = 0
         entry.activity_model_calls = 0
-        entry.activity_phase = "Thinking"
+        entry.activity_phase = ActivityPhase.THINKING
+        entry.activity_phase_detail = ""
         entry.activity_waiting = False
         entry.activity_stream_tool = ""
         entry.activity_stream_path = ""
@@ -1138,7 +1177,7 @@ class DesktopHost:
         if entry.busy:
             return
         session = entry.session
-        self._set_busy(entry, True, phase="Compacting context")
+        self._set_busy(entry, True, phase=ActivityPhase.COMPACTING)
         self._event(entry, add_note, "Compacting context…")
         try:
             # compact emits the result note itself (success / failure /
@@ -1167,7 +1206,7 @@ class DesktopHost:
             if not self.engine.projects():
                 await self.pick_workspace()
                 return
-            if self._page != "chat":
+            if self._page != Page.CHAT:
                 self.close_page()
             await self._discard_drafts()
             self._active_id = ""
@@ -1178,7 +1217,7 @@ class DesktopHost:
                 self._set_transcript(lambda _t: Transcript([]))
             self._refresh()
             return
-        if self._page != "chat":
+        if self._page != Page.CHAT:
             self.close_page()
         target = Path(workspace).expanduser()
         if not target.is_dir():
@@ -1201,7 +1240,7 @@ class DesktopHost:
         """Open a fresh draft session in ``workspace`` and remember it."""
         if self._closing:
             return
-        if self._page != "chat":
+        if self._page != Page.CHAT:
             self.close_page()
         if await self._open_session(workspace):
             try:
@@ -1504,7 +1543,7 @@ class DesktopHost:
             await self._discard_drafts(keep=session.session_id)
             if self._set_transcript is not None:
                 self._set_transcript(lambda _t: entry.transcript)
-            self._page = "chat"
+            self._page = Page.CHAT
             self._seed_composer("")
             return True
         except Exception as exc:  # noqa: BLE001 - keep existing sessions usable
@@ -1538,7 +1577,7 @@ class DesktopHost:
         if session_id == self._active_id:
             # Clicking the highlighted sidebar row from Settings should
             # return to the conversation, not behave as a dead click.
-            if self._page != "chat":
+            if self._page != Page.CHAT:
                 self.close_page()
             return
         previous = self._entries.get(self._active_id)
@@ -1548,7 +1587,7 @@ class DesktopHost:
         entry.unseen = False
         entry.last_active_at = time.time()
         self._active_id = session_id
-        self._page = "chat"
+        self._page = Page.CHAT
         self._suggestions = None
         self._render_dropdown()
         self._seed_composer("")
@@ -1824,7 +1863,7 @@ class DesktopHost:
     def open_settings(self, *, panel: str = "") -> None:
         if self._closing:
             return
-        self._page = "settings"
+        self._page = Page.SETTINGS
         if self._suggestions is not None:
             self._suggestions = None
             self._render_dropdown()
@@ -1833,9 +1872,9 @@ class DesktopHost:
         self._refresh()
 
     def close_page(self) -> None:
-        if self._page == "chat":
+        if self._page == Page.CHAT:
             return
-        self._page = "chat"
+        self._page = Page.CHAT
         self._settings_panel = ""
         self._refresh()
         if self._active_id in self._entries and self._set_transcript is not None:
@@ -1846,7 +1885,7 @@ class DesktopHost:
         self.page.run_task(self._focus_composer)
 
     def fill_composer(self, prompt: str) -> None:
-        if self._page != "chat":
+        if self._page != Page.CHAT:
             self.close_page()
         # Remount the input with the prompt as its seed; autofocus focuses it.
         self._seed_composer(prompt)
@@ -1858,7 +1897,7 @@ class DesktopHost:
         the seed), so IME composition is never disturbed. Suggestions render as
         a separate list, not by patching the field.
         """
-        if self._page != "chat":
+        if self._page != Page.CHAT:
             return
         self._composer_text = text
         self._suggestions = self._compute_suggestions(text)
@@ -1893,12 +1932,12 @@ class DesktopHost:
                 for info in infos
                 if needle in info.name.lower() and (info.executable or info.children)
             ]
-            return Suggestions("command", token, tuple(items)) if items else None
+            return Suggestions(SuggestionMode.COMMAND, token, tuple(items)) if items else None
         if token.startswith("@"):
             items = tuple(Suggestion(path, path) for path in self.session.suggest_files(token[1:]))[
                 :8
             ]
-            return Suggestions("file", token, items) if items else None
+            return Suggestions(SuggestionMode.FILE, token, items) if items else None
         return None
 
     def pick_suggestion(self, value: str) -> None:
@@ -1912,7 +1951,7 @@ class DesktopHost:
         current = self._composer_text
         token = suggestions.token
         head = current[: len(current) - len(token)] if current.endswith(token) else current
-        if suggestions.mode == "command":
+        if suggestions.mode == SuggestionMode.COMMAND:
             completed = f"{head}/{item.value}"
             if not item.executable:
                 completed += "/"
@@ -1921,7 +1960,7 @@ class DesktopHost:
         self._suggestions = None
         self._render_dropdown()
         self.fill_composer(completed)
-        if suggestions.mode == "command" and not item.executable:
+        if suggestions.mode == SuggestionMode.COMMAND and not item.executable:
             self.on_composer_change(completed)
 
     def toggle_sidebar(self) -> None:
@@ -1951,7 +1990,7 @@ class DesktopHost:
             if 0 <= index < len(ids):
                 self.switch_session(ids[index])
             return
-        if self._page != "chat" or self._suggestions is None or not self._suggestions.items:
+        if self._page != Page.CHAT or self._suggestions is None or not self._suggestions.items:
             return
         key = e.key.lower().replace(" ", "")
         count = len(self._suggestions.items)
@@ -2017,9 +2056,11 @@ class DesktopHost:
         """Ask the user to approve a tool call (deny or allow_once)."""
         async with self._modal_lock:
             previous_phase = entry.activity_phase
+            previous_detail = entry.activity_phase_detail
             self._update_activity(
                 entry,
-                phase=f"{name} requires confirmation",
+                phase=ActivityPhase.AWAITING_CONFIRM,
+                phase_detail=name,
                 waiting=True,
             )
             palette = self._palette()
@@ -2060,25 +2101,27 @@ class DesktopHost:
                 self._update_activity(
                     entry,
                     phase=previous_phase,
+                    phase_detail=previous_detail,
                     waiting=False,
                 )
 
     async def ask_user(
         self,
         entry: _SessionEntry,
-        request: views.AskUserRequest,
-    ) -> views.AskUserResponse:
+        request: contracts.AskUserRequest,
+    ) -> contracts.AskUserResponse:
         """Show the ask_user modal and wait for the user's answer."""
         async with self._modal_lock:
             previous_phase = entry.activity_phase
+            previous_detail = entry.activity_phase_detail
             self._update_activity(
                 entry,
-                phase="Waiting for your answer",
+                phase=ActivityPhase.AWAITING_ANSWER,
                 waiting=True,
             )
             palette = self._palette()
             loop = asyncio.get_running_loop()
-            response: asyncio.Future[views.AskUserResponse] = loop.create_future()
+            response: asyncio.Future[contracts.AskUserResponse] = loop.create_future()
 
             closed = False
 
@@ -2093,7 +2136,7 @@ class DesktopHost:
                     return
                 selected = result.get("selected_option")
                 response.set_result(
-                    views.AskUserResponse(
+                    contracts.AskUserResponse(
                         answer=str(result.get("answer") or ""),
                         selected_option=str(selected) if isinstance(selected, str) else None,
                         timed_out=result.get("timed_out") is True,
@@ -2123,6 +2166,7 @@ class DesktopHost:
                 self._update_activity(
                     entry,
                     phase=previous_phase,
+                    phase_detail=previous_detail,
                     waiting=False,
                 )
 
@@ -2175,7 +2219,7 @@ class DesktopHost:
 
     def save_memory(
         self,
-        memory: views.MemoryInput | views.MemoryUpdateInput | Mapping[str, object],
+        memory: contracts.MemoryInput | contracts.MemoryUpdateInput | Mapping[str, object],
         memory_id: str | None = None,
     ) -> tuple[str, bool]:
         """Create or update one long-term memory; returns a status tuple."""
@@ -2211,7 +2255,7 @@ class DesktopHost:
 
     def save_connection(
         self,
-        connection: views.ConnectionInput | Mapping[str, object],
+        connection: contracts.ConnectionInput | Mapping[str, object],
         existing_name: str | None = None,
         set_default: bool = False,
     ) -> tuple[str, bool]:
@@ -2230,7 +2274,7 @@ class DesktopHost:
         self,
         connection_name: str,
         force: bool = False,
-    ) -> tuple[views.ModelOptionOutput, ...]:
+    ) -> tuple[contracts.ModelOptionOutput, ...]:
         """Fetch compatible model options for one saved connection via on_core."""
         return await self.engine.list_models(connection_name, force=force)
 
@@ -2307,7 +2351,7 @@ class DesktopHost:
 
     async def save_mcp_server(
         self,
-        server: views.McpServerInput | Mapping[str, object],
+        server: contracts.McpServerInput | Mapping[str, object],
         existing_name: str | None = None,
     ) -> tuple[str, bool]:
         return await self._run_mcp_action(
@@ -2334,7 +2378,7 @@ class DesktopHost:
 
     def save_permissions(
         self,
-        shell_rules: views.ShellRules | Mapping[str, Sequence[str]],
+        shell_rules: contracts.ShellRules | Mapping[str, Sequence[str]],
     ) -> tuple[str, bool]:
         return self._run_settings_action(
             lambda: self.engine.save_permissions(shell_rules),
@@ -2361,12 +2405,12 @@ class DesktopHost:
         self,
         shell_command: str,
         shell_rules: Mapping[str, Sequence[str]] | None = None,
-    ) -> views.ShellPermissionPreviewOutput:
+    ) -> contracts.ShellPermissionPreviewOutput:
         return self.engine.preview_shell_permission(shell_command, shell_rules=shell_rules)
 
     def validate_shell_permission_rule(
         self, action: str, pattern: str
-    ) -> views.RuleValidationOutput:
+    ) -> contracts.RuleValidationOutput:
         return self.engine.validate_shell_permission_rule(action, pattern)
 
     # -- state -----------------------------------------------------------
@@ -2383,7 +2427,7 @@ class DesktopHost:
         entry: _SessionEntry,
         busy: bool,
         *,
-        phase: str = "Thinking",
+        phase: ActivityPhase = ActivityPhase.THINKING,
     ) -> None:
         entry.busy = busy
         entry.last_active_at = time.time()
@@ -2392,6 +2436,7 @@ class DesktopHost:
             entry.activity_started = time.monotonic()
             entry.work_finished_seconds = None
             entry.activity_phase = phase
+            entry.activity_phase_detail = ""
             entry.activity_waiting = False
             entry.activity_agents.clear()
             entry.activity_tool_calls = 0
@@ -2407,6 +2452,7 @@ class DesktopHost:
                 entry.activity_last_seconds = max(0, int(time.monotonic() - entry.activity_started))
             entry.activity_started = None
             entry.work_finished_seconds = None
+            entry.activity_phase_detail = ""
             entry.activity_waiting = False
             entry.activity_stream_tool = ""
             entry.activity_stream_path = ""

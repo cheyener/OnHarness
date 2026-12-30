@@ -9,14 +9,16 @@ value prop, so the field is not remounted while typing.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, cast
 
 import flet as ft
 
-from ..formatting import format_context_window, truncate
-from ..state.ui_state import ActivitySnapshot
+from on_core import contracts
+
+from ..formatting import format_context_window, format_sandbox_backend, truncate
+from ..state.ui_state import ActivityPhase, ActivitySnapshot
 from .checklist_panel import ChecklistTrigger
 from .sidebar import _hover_on, _use_hover
 from .status_bar import status_details, usage_readout
@@ -79,19 +81,16 @@ class _SandboxDisplay:
 
 def _describe_sandbox(
     _palette: Palette,
-    sandbox: Any | None,
+    sandbox: contracts.SandboxStatusOutput | None,
 ) -> _SandboxDisplay:
     """Resolve display labels for the host shell sandbox state."""
-    on = bool(sandbox is not None and getattr(sandbox, "enabled", False))
-    installable = bool(sandbox is not None and getattr(sandbox, "installable", False))
-    raw_backend = str(getattr(sandbox, "backend", "") or "").strip()
-    backend_label = "MXC" if raw_backend.lower() == "mxc" else raw_backend.title()
-    reason = str(getattr(sandbox, "reason", "") or "").strip()
+    if sandbox is None:
+        return _SandboxDisplay(on=False, installable=False, backend_label="", reason="")
     return _SandboxDisplay(
-        on=on,
-        installable=installable,
-        backend_label=backend_label,
-        reason=reason,
+        on=bool(sandbox.enabled),
+        installable=bool(sandbox.installable),
+        backend_label=format_sandbox_backend(sandbox.backend),
+        reason=sandbox.reason.strip(),
     )
 
 
@@ -210,7 +209,7 @@ def _mode_lock_hint(
     installing: bool = False,
 ) -> str | None:
     """Return the lock hint for a mode unavailable under the current sandbox state."""
-    if name != "build" or sb.on:
+    if name != contracts.ApprovalMode.BUILD or sb.on:
         return None
     if installing:
         return "Requires shell sandbox · downloading MXC…"
@@ -225,7 +224,7 @@ def _ModeMenu(
     *,
     agent_names: tuple[str, ...],
     agent_name: str,
-    sandbox: Any | None,
+    sandbox: contracts.SandboxStatusOutput | None,
     sandbox_installing: bool,
     locked: bool,
     compact: bool,
@@ -656,7 +655,9 @@ def _EffortMenu(
             palette,
             ft.Icons.BOLT_ROUNDED,
             chip_label,
-            palette.text_tertiary if effort == "none" else palette.text_secondary,
+            palette.text_tertiary
+            if effort == contracts.ReasoningEffort.NONE
+            else palette.text_secondary,
             compact=compact,
             tooltip=f"Reasoning effort: {label_full}",
         ),
@@ -745,21 +746,21 @@ def _work_status_glyph(palette: Palette, activity: ActivitySnapshot) -> ft.Contr
     if activity.waiting:
         glyph = ft.Icons.SHIELD_OUTLINED
         animated = False
-    elif activity.stream_tool == "write":
+    elif activity.stream_tool == contracts.ToolName.WRITE:
         glyph = ft.Icons.EDIT_NOTE_ROUNDED
-    elif activity.stream_tool == "edit":
+    elif activity.stream_tool == contracts.ToolName.EDIT:
         glyph = ft.Icons.EDIT_ROUNDED
     elif activity.stream_tool:
         glyph = ft.Icons.HOURGLASS_TOP_ROUNDED
     elif activity.running_tools:
         glyph = ft.Icons.SYNC_ROUNDED
-    elif "agent" in activity.phase:
+    elif activity.phase == ActivityPhase.RUNNING_AGENTS:
         glyph = ft.Icons.GROUPS_ROUNDED
-    elif activity.phase == "Responding":
+    elif activity.phase == ActivityPhase.RESPONDING:
         glyph = ft.Icons.CHAT_BUBBLE_OUTLINE_ROUNDED
-    elif activity.phase in ("", "Thinking"):
+    elif activity.phase == ActivityPhase.THINKING:
         glyph = ft.Icons.PSYCHOLOGY_OUTLINED
-    elif "Compacting" in activity.phase:
+    elif activity.phase == ActivityPhase.COMPACTING:
         glyph = ft.Icons.COMPRESS_ROUNDED
     else:
         glyph = ft.Icons.BOLT_ROUNDED
@@ -770,7 +771,7 @@ def _work_status_glyph(palette: Palette, activity: ActivitySnapshot) -> ft.Contr
 def _work_chip(
     palette: Palette,
     activity: ActivitySnapshot,
-    usage: Any | None = None,
+    usage: contracts.ContextUsageOutput | None = None,
 ) -> ft.Container:
     """Merged agent-state + context chip, separate from the folder pill.
 
@@ -1280,7 +1281,7 @@ def ComposerView(
     connection_name: str = "",
     model_name: str = "",
     context_window: int = 300_000,
-    connections: tuple[Any, ...] = (),
+    connections: tuple[contracts.ConnectionOutput, ...] = (),
     on_open_model_picker: Callable[[], None] | None = None,
     workspace_name: str = "",
     workspace_path: str = "",
@@ -1291,13 +1292,13 @@ def ComposerView(
     on_select_workspace: Callable[[str], None] | None = None,
     on_open_workspace: Callable[[], None] | None = None,
     on_create_workspace: Callable[[], None] | None = None,
-    checklist: tuple[Mapping[str, str], ...] = (),
+    checklist: tuple[contracts.ChecklistItemOutput, ...] = (),
     checklist_expanded: bool = False,
     on_toggle_checklist: Callable[[], None] | None = None,
-    tasks: tuple[Any, ...] = (),
+    tasks: tuple[contracts.TaskOutput, ...] = (),
     tasks_expanded: bool = False,
     on_toggle_tasks: Callable[[], None] | None = None,
-    sandbox: Any | None = None,
+    sandbox: contracts.SandboxStatusOutput | None = None,
     sandbox_installing: bool = False,
     on_open_sandbox_settings: Callable[[], None] | None = None,
 ):

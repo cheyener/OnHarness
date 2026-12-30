@@ -17,6 +17,8 @@ from typing import Any
 
 import flet as ft
 
+from on_core import contracts
+
 from ..formatting import format_context_window
 from .theme import (
     MONO_FONT,
@@ -72,10 +74,10 @@ def _short_usage_error(exc: Exception) -> str:
     return "Unavailable"
 
 
-def _is_opencode_conn(conn: Any) -> bool:
+def _is_opencode_conn(conn: contracts.ConnectionOutput | None) -> bool:
     if conn is None:
         return False
-    return str(getattr(conn, "provider", "") or "").strip().lower() == "opencode"
+    return str(conn.provider or "").strip().lower() == contracts.ProviderId.OPENCODE
 
 
 _QUOTA_DISPLAY_LABELS = {

@@ -12,14 +12,18 @@ from typing import Any
 
 import flet as ft
 
+from on_core import contracts
+
 from ..formatting import (
     activity_headline,
+    activity_phase_label,
     format_elapsed,
     format_tool_args,
     preview,
     tool_summary,
 )
 from ..state.transcript import (
+    CONTENT_TOOLS,
     AssistantItem,
     Item,
     NoteItem,
@@ -53,55 +57,55 @@ GAP_TURN = 28
 
 def _tool_visual(name: str, palette: Palette) -> tuple[ft.IconData, str, str]:
     """Return ``(icon, fg, bg)`` tuned to each tool category (pure flat)."""
-    if name == "shell":
+    if name == contracts.ToolName.SHELL:
         return (
             ft.Icons.TERMINAL_ROUNDED,
             palette.yellow,
             ft.Colors.with_opacity(0.13, palette.yellow),
         )
-    if name in ("write", "edit"):
+    if name in CONTENT_TOOLS:
         return (
             ft.Icons.EDIT_NOTE_ROUNDED,
             palette.accent,
             palette.accent_soft,
         )
-    if name in ("read", "list"):
+    if name == contracts.ToolName.READ:
         return (
             ft.Icons.DESCRIPTION_OUTLINED,
             palette.text_secondary,
             palette.surface_hover if not palette.is_dark else palette.surface_raised,
         )
-    if name in ("glob", "grep"):
+    if name in (contracts.ToolName.GLOB, contracts.ToolName.GREP):
         return (
             ft.Icons.SEARCH_ROUNDED,
             palette.text_secondary,
             palette.surface_hover if not palette.is_dark else palette.surface_raised,
         )
-    if name in ("web_search", "web_fetch"):
+    if name in (contracts.ToolName.WEB_SEARCH, contracts.ToolName.WEB_FETCH):
         return (
             ft.Icons.PUBLIC_ROUNDED,
             palette.accent,
             palette.accent_soft,
         )
-    if name in ("mcp_list", "mcp_call"):
+    if name in (contracts.ToolName.MCP_LIST, contracts.ToolName.MCP_CALL):
         return (
             ft.Icons.HUB_ROUNDED,
             palette.accent,
             palette.accent_soft,
         )
-    if name == "skill":
+    if name == contracts.ToolName.SKILL:
         return (
             ft.Icons.AUTO_AWESOME_ROUNDED,
             palette.accent,
             palette.accent_soft,
         )
-    if name == "subagent":
+    if name == contracts.ToolName.SUBAGENT:
         return (
             ft.Icons.ACCOUNT_TREE_ROUNDED,
             palette.accent,
             palette.accent_soft,
         )
-    if name == "checklist":
+    if name == contracts.ToolName.CHECKLIST:
         return (
             ft.Icons.CHECKLIST_ROUNDED,
             palette.accent,
@@ -307,10 +311,6 @@ def SegmentView(seg: Segment, palette: Palette, markdown: bool):
     return ft.Column(controls, spacing=10, tight=True)
 
 
-def _tool_failed(output: str | None) -> bool:
-    return output is not None and output.lstrip().startswith("Error:")
-
-
 _DIFF_LINE_COUNT_CACHE: dict[int, tuple[str, int]] = {}
 
 
@@ -454,17 +454,17 @@ def _change_preview(
     inset: bool = True,
 ) -> ft.Control | None:
     """Change preview for write/edit cards."""
-    if call.name == "write":
+    if call.name == contracts.ToolName.WRITE:
         removed = ""
         added = str(call.args.get("content") or "")
-    elif call.name == "edit":
+    elif call.name == contracts.ToolName.EDIT:
         removed = str(call.args.get("oldString") or "")
         added = str(call.args.get("newString") or "")
     else:
         return None
     if not removed and not added:
         return None
-    if call.name == "edit":
+    if call.name == contracts.ToolName.EDIT:
         panes = _edit_pair_panes(removed, added, palette, preview_chars)
     else:
         # A write is all additions: one full-width pane reads better than an
@@ -504,7 +504,7 @@ def _tool_status(call: ToolCall, palette: Palette) -> ft.Row:
                 color=palette.accent,
             ),
         ]
-    elif _tool_failed(call.output):
+    elif call.is_error:
         controls = [
             ft.Icon(ft.Icons.ERROR_OUTLINE, size=14.5, color=palette.red),
             ft.Text(
@@ -577,7 +577,7 @@ def ToolCallView(call: ToolCall, palette: Palette, preview_chars: int, divided: 
             content=ft.Icon(tool_icon, size=13, color=icon_fg),
         )
     ]
-    if call.name == "subagent":
+    if call.name == contracts.ToolName.SUBAGENT:
         description = str(call.args.get("description") or "Delegated task")
         agent = str(call.args.get("agent") or "explore")
         header.extend(
@@ -663,7 +663,7 @@ def ToolCallView(call: ToolCall, palette: Palette, preview_chars: int, divided: 
         body.append(change)
     # A failure is the one result that matters while the card is closed: show
     # a short, char-truncated preview; the modal contains the complete result.
-    if call.output is not None and _tool_failed(call.output):
+    if call.output is not None and call.is_error:
         body.append(
             ft.Container(
                 content=ft.Text(
@@ -695,7 +695,11 @@ def _group_mix(calls: list[ToolCall]) -> str:
     """First-seen tool mix for a collapsed run: ``read ×2 · grep · shell``."""
     counts: dict[str, int] = {}
     for call in calls:
-        label = str(call.args.get("agent") or "agent") if call.name == "subagent" else call.name
+        label = (
+            str(call.args.get("agent") or "agent")
+            if call.name == contracts.ToolName.SUBAGENT
+            else call.name
+        )
         counts[label] = counts.get(label, 0) + 1
     return " · ".join(
         f"{label} ×{count}" if count > 1 else label for label, count in counts.items()
@@ -704,7 +708,7 @@ def _group_mix(calls: list[ToolCall]) -> str:
 
 def _tool_detail_title(call: ToolCall, palette: Palette) -> ft.Row:
     tool_icon, icon_fg, icon_bg = _tool_visual(call.name, palette)
-    if call.name == "subagent":
+    if call.name == contracts.ToolName.SUBAGENT:
         title = str(call.args.get("description") or "Delegated task")
         subtitle = f"{call.args.get('agent') or 'explore'} · delegated task"
     else:
@@ -791,7 +795,7 @@ def _tool_detail_body(call: ToolCall, palette: Palette) -> ft.Column:
             _detail_block(
                 call.output,
                 palette,
-                color=palette.red if _tool_failed(call.output) else None,
+                color=palette.red if call.is_error else None,
             )
         )
     return ft.Column(
@@ -939,7 +943,7 @@ def _process_summary(
     ]
     has_tools = bool(all_calls)
     running = [call for call in all_calls if call.output is None]
-    failed_count = sum(1 for call in all_calls if _tool_failed(call.output))
+    failed_count = sum(1 for call in all_calls if call.output is not None and call.is_error)
     has_thinking = any(
         isinstance(part, Segment) and bool(part.thinking.strip())
         for part in parts
@@ -955,13 +959,13 @@ def _process_summary(
     if active:
         if running:
             if len(running) > 1:
-                subagents_only = all(c.name == "subagent" for c in running)
+                subagents_only = all(c.name == contracts.ToolName.SUBAGENT for c in running)
                 live = (
                     f"{len(running)} agents running"
                     if subagents_only
                     else f"Running {len(running)} tools"
                 )
-            elif running[0].name == "subagent":
+            elif running[0].name == contracts.ToolName.SUBAGENT:
                 live = f"Running {running[0].args.get('agent') or 'agent'}"
             else:
                 live = f"Running {running[0].name}"
@@ -1398,7 +1402,7 @@ def _inline_busy_strip(activity: ActivitySnapshot, palette: Palette) -> ft.Conta
                     color=palette.accent,
                 ),
                 ft.Text(
-                    activity.phase or "Working",
+                    activity_phase_label(activity),
                     size=palette.fs(12),
                     weight=ft.FontWeight.W_500,
                     color=palette.text_secondary,
@@ -1470,7 +1474,7 @@ def AssistantTurnView(
                 preview_chars=preview_chars,
                 active=fold_active and not fold_waiting,
                 waiting=fold_waiting,
-                phase=live_activity.phase if live_activity is not None else "",
+                phase=activity_phase_label(live_activity) if live_activity is not None else "",
                 live_detail=live_detail,
                 duration_seconds=duration_seconds,
                 expanded=expanded,

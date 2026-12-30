@@ -19,12 +19,20 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from enum import StrEnum
+
+from on_core import contracts
 
 STREAM_INTERVAL_SECONDS = 0.05
 
+
+class StreamKind(StrEnum):
+    THINKING = "thinking"
+    ANSWER = "answer"
+
 # Tools that change workspace content get their own card in the transcript so
 # the edit itself stays readable; every other tool folds into a run summary.
-CONTENT_TOOLS = frozenset({"write", "edit"})
+CONTENT_TOOLS = frozenset({contracts.ToolName.WRITE, contracts.ToolName.EDIT})
 
 
 # ---------------------------------------------------------------------------
@@ -39,6 +47,7 @@ class ToolCall:
     args: dict[str, object]
     output: str | None = None  # None = still running
     correlation_id: str | None = None  # Only needed while running; id stays the provider ID.
+    is_error: bool = False
 
 
 @dataclass
@@ -122,7 +131,7 @@ def add_note(t: Transcript, text: str) -> Transcript:
     return replace(t, items=items, next_id=t.next_id + 1)
 
 
-def _stream(t: Transcript, kind: str, delta: str) -> Transcript:
+def _stream(t: Transcript, kind: StreamKind, delta: str) -> Transcript:
     """Append a thinking/answer delta to the open reply, or open a new one."""
     if not delta:
         return t
@@ -135,19 +144,19 @@ def _stream(t: Transcript, kind: str, delta: str) -> Transcript:
         body=[],
         live=Segment(
             t.next_id + 1,
-            thinking=delta if kind == "thinking" else "",
-            answer=delta if kind == "answer" else "",
+            thinking=delta if kind == StreamKind.THINKING else "",
+            answer=delta if kind == StreamKind.ANSWER else "",
         ),
     )
     return replace(t, items=[*t.items, item], next_id=t.next_id + 2, active_start=_turn_start(t))
 
 
 def add_thinking(t: Transcript, delta: str) -> Transcript:
-    return _stream(t, "thinking", delta)
+    return _stream(t, StreamKind.THINKING, delta)
 
 
 def add_answer(t: Transcript, delta: str) -> Transcript:
-    return _stream(t, "answer", delta)
+    return _stream(t, StreamKind.ANSWER, delta)
 
 
 def _fold(items: list[Item], start: int) -> tuple[list[Item], int | None]:
@@ -221,6 +230,8 @@ def set_tool_result(
     name: str,
     output: str,
     correlation_id: str | None = None,
+    *,
+    is_error: bool = False,
 ) -> Transcript:
     items = list(t.items)
     for i in range(_turn_start(t), len(items)):
@@ -238,7 +249,12 @@ def set_tool_result(
                     if call.id != call_id or (not call_id and call.name != name):
                         continue
                 calls = list(group.calls)
-                calls[ci] = replace(call, output=output.rstrip(), correlation_id=None)
+                calls[ci] = replace(
+                    call,
+                    output=output.rstrip(),
+                    correlation_id=None,
+                    is_error=is_error,
+                )
                 body = list(item.body)
                 body[gi] = replace(group, calls=calls)
                 items[i] = replace(item, body=body)
@@ -280,10 +296,10 @@ class TranscriptStream:
         set_transcript: Callable[[Callable[[Transcript], Transcript]], None],
     ) -> None:
         self._set = set_transcript
-        self._pending: list[tuple[str, str]] = []
+        self._pending: list[tuple[StreamKind, str]] = []
         self._flusher: asyncio.Task | None = None
 
-    def emit_text(self, kind: str, delta: str) -> None:
+    def emit_text(self, kind: StreamKind, delta: str) -> None:
         if not delta:
             return
         self._pending.append((kind, delta))

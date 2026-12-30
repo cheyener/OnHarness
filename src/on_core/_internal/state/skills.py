@@ -11,8 +11,13 @@ from pathlib import Path
 
 import yaml
 
+from on_core.contracts import SkillScope
+
 from ..primitives import persistence as _persistence
 from ..primitives.confined_fs import (
+    ConfinedSymlinkError,
+    FileTooLargeError,
+    SymlinkPathError,
     is_symlink_or_reparse,
     read_confined_bytes,
     resolve_confined_dir,
@@ -21,8 +26,8 @@ from ..primitives.persistence import write_text as _write_text
 from .constants import MAX_OUTPUT_CHARS, READ_DEFAULT_LIMIT
 
 SKILL_FILENAME = "SKILL.md"
-SKILL_SCOPE_USER = "user"
-SKILL_SCOPE_PROJECT = "project"
+SKILL_SCOPE_USER = SkillScope.USER
+SKILL_SCOPE_PROJECT = SkillScope.PROJECT
 PROJECT_SKILLS_PATH = Path(".on-harness") / "skills"
 SKILL_STRUCTURE_MAX_ENTRIES = 100
 SKILL_STRUCTURE_MAX_DEPTH = 4
@@ -37,7 +42,7 @@ class SkillInternal:
 
     name: str
     description: str
-    scope: str
+    scope: SkillScope
 
 
 @dataclass(frozen=True)
@@ -357,8 +362,8 @@ def default_skills_dir() -> Path:
 def skill_roots(
     workspace: Path | None,
     user_skills_dir: Path | None | object = DEFAULT_USER_SKILLS_DIR,
-) -> list[tuple[Path, str]]:
-    roots: list[tuple[Path, str]] = []
+) -> list[tuple[Path, SkillScope]]:
+    roots: list[tuple[Path, SkillScope]] = []
     raw_user: Path | None = None
     if user_skills_dir is DEFAULT_USER_SKILLS_DIR:
         raw_user = default_skills_dir().expanduser()
@@ -433,7 +438,7 @@ def read_bundled_file(
     if ".." in Path(file).parts:
         raise ValueError("file escapes the skill directory")
     if is_symlink_or_reparse(skill_directory):
-        raise ValueError("skill directory must not be a symlink")
+        raise SymlinkPathError("skill directory must not be a symlink")
     base = skill_directory.resolve()
     target = base / file
     try:
@@ -449,10 +454,10 @@ def read_bundled_file(
         raise IsADirectoryError(f"File is a directory: {file}") from exc
     except FileNotFoundError as exc:
         raise FileNotFoundError(f"File not found in skill '{file}'") from exc
-    except ValueError as exc:
-        if "exceeds" in str(exc):
-            raise ValueError(f"File is too large to read (max {max_bytes} bytes): {file}") from exc
-        raise
+    except FileTooLargeError as exc:
+        raise FileTooLargeError(
+            f"File is too large to read (max {max_bytes} bytes): {file}"
+        ) from exc
     return base, data
 
 
@@ -483,13 +488,13 @@ def _normalize_workspace(workspace: object, *, require_absolute: bool = True) ->
         return path
 
 
-def _parse_scope(value: object) -> str:
+def _parse_scope(value: object) -> SkillScope:
     if not isinstance(value, str):
         raise ValueError("scope must be 'user' or 'project'")
     scope = value.strip().lower()
     if scope not in _SCOPES:
         raise ValueError("scope must be 'user' or 'project'")
-    return scope
+    return SkillScope(scope)
 
 
 def _required_text(value: object, field: str) -> str:
@@ -521,8 +526,8 @@ def _resolve_directory(directory: Path | None | object) -> Path | None:
 def _resolved_skill_roots(
     workspace: Path | None,
     directory: Path | None | object,
-) -> list[tuple[Path, str]]:
-    resolved: list[tuple[Path, str]] = []
+) -> list[tuple[Path, SkillScope]]:
+    resolved: list[tuple[Path, SkillScope]] = []
     for raw_root, scope in skill_roots(workspace, _resolve_directory(directory)):
         try:
             resolved.append((Path(raw_root).expanduser().resolve(), scope))
@@ -556,7 +561,7 @@ def entries(
                 if text is None:
                     continue
                 meta = parse_skill_meta(text, entry, scope)
-                skill = SkillInternal(meta.name, meta.description, meta.scope)
+                skill = SkillInternal(meta.name, meta.description, scope)
             except (OSError, UnicodeError, ValueError) as exc:
                 logger.warning("skill %s skipped: %s", skill_md_path, exc)
                 if warnings is not None:
@@ -667,12 +672,12 @@ def save_skill(
     root = _skill_root_for(scope, workspace_path, directory=directory)
     skill_dir = root / name
     if is_symlink_or_reparse(skill_dir):
-        raise ValueError("skill directory must not be a symlink")
+        raise SymlinkPathError("skill directory must not be a symlink")
     if skill_dir.exists() and not skill_dir.is_dir():
         raise ValueError(f"skill path is not a directory: {name}")
     skill_file = skill_dir / SKILL_FILENAME
     if is_symlink_or_reparse(skill_file):
-        raise ValueError("SKILL.md must not be a symlink")
+        raise SymlinkPathError("SKILL.md must not be a symlink")
     frontmatter = yaml.safe_dump(
         {"name": name, "description": description}, allow_unicode=True, sort_keys=False
     ).strip()
@@ -705,6 +710,8 @@ def _read_skill_md(root: Path, skill_file: Path) -> str | None:
         )
     except FileNotFoundError:
         return None
+    except ConfinedSymlinkError as exc:
+        raise SymlinkPathError(str(exc)) from exc
     except PermissionError as exc:
         raise ValueError(str(exc)) from exc
     return data.decode("utf-8")
@@ -727,7 +734,7 @@ def delete_skill(
         raise ValueError(f"unknown skill '{normalized_name}'")
     skill_file = target / SKILL_FILENAME
     if is_symlink_or_reparse(skill_file):
-        raise ValueError("SKILL.md must not be a symlink")
+        raise SymlinkPathError("SKILL.md must not be a symlink")
     if not skill_file.is_file():
         raise ValueError(f"unknown skill '{normalized_name}'")
     description = ""
@@ -736,10 +743,9 @@ def delete_skill(
         if text is not None:
             fields, _body, _line = split_frontmatter(text)
             description = " ".join(fields.get("description", "").split())
-    except ValueError as exc:
-        if "symlink" in str(exc):
-            raise
-    except (OSError, UnicodeError):
+    except SymlinkPathError:
+        raise
+    except (OSError, UnicodeError, ValueError):
         pass
     try:
         shutil.rmtree(target)
@@ -760,7 +766,7 @@ def _skill_root_for(
             raise RuntimeError("User skills directory is not configured")
         user_root = resolved_dir.expanduser()
         if is_symlink_or_reparse(user_root):
-            raise ValueError("user skills directory must not be a symlink")
+            raise SymlinkPathError("user skills directory must not be a symlink")
         return user_root
     workspace_path = _normalize_workspace(workspace)
     if workspace_path is None:
@@ -772,6 +778,6 @@ def _skill_root_for(
     )
     if project_root is not None:
         return project_root
-    raise ValueError(
+    raise SymlinkPathError(
         "project skills directory must stay inside the workspace and must not contain symlinks"
     )

@@ -10,9 +10,11 @@ import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from on_core.contracts import ToolName
+
 from ..actions.tools import Tool
 from ..primitives import persistence as _persistence
-from ..primitives.persistence import load_json_mapping, write_json
+from ..primitives.persistence import ROOT_NOT_OBJECT_ERROR, load_json_mapping, write_json
 from ..state.types import ApprovalMode, ToolCapability
 from .permissions import (
     CONFIG_ACTIONS,
@@ -28,7 +30,7 @@ from .permissions import (
 
 # A lightweight placeholder tool descriptor used for shell rule preview.
 _PREVIEW_SHELL_TOOL = Tool(
-    name="shell",
+    name=ToolName.SHELL,
     description="preview",
     parameters={},
     capability=ToolCapability.EXEC,
@@ -58,7 +60,7 @@ def _parse_permissions_file(
     raw, error = load_json_mapping(path)
     if error is not None:
         if warnings is not None:
-            if error == "root must be a JSON object":
+            if error == ROOT_NOT_OBJECT_ERROR:
                 warnings.append(f"permissions.json: top-level value in {path} must be an object")
             else:
                 warnings.append(f"permissions.json: could not load {path}: {error}")
