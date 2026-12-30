@@ -1249,3 +1249,77 @@ async def test_desktop_host_install_sandbox_shutdown_and_retry_stress(
             assert host._sandbox_install_message == ""
         finally:
             await host._shutdown()
+
+
+async def test_save_projects_config_oserror_in_on_turn_started_preserves_turn_and_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #41: OSError saving desktop.json never kills TurnQueue or mutates config."""
+    from dataclasses import replace
+
+    from on_desktop import host as host_mod
+    from on_desktop.state.transcript import NoteItem
+
+    ws = tmp_path / "untracked-ws"
+    ws.mkdir()
+
+    async with Engine(tmp_path / "data") as engine:
+        engine.save_connection(views.ConnectionInput(name="c", api_key="k", default_model="m"))
+        initial_cfg = DesktopConfig()
+        host = DesktopHost(
+            FakePage(),  # type: ignore[arg-type]
+            engine,
+            initial_cfg,
+            tmp_path / "data" / "desktop.json",
+        )
+        try:
+            await host.mount()
+            await host._activate_workspace(ws)
+
+            # Force save_desktop_config to fail with OSError when the first turn starts.
+            def fail_save(_path: Path, _cfg: DesktopConfig) -> None:
+                raise PermissionError("read-only disk")
+
+            monkeypatch.setattr(host_mod, "save_desktop_config", fail_save)
+            # Clear projects from in-memory config so _on_turn_started attempts persistence.
+            host.desktop_config = replace(host.desktop_config, projects=())
+            before_config = host.desktop_config
+
+            entry = host.active
+            assert entry.draft is True
+            # Replace LLM with a simple immediate answer so the full turn runs cleanly.
+            entry.session._session_orchestrator.llm_client = FakeReplyLLM("hello back")
+
+            reply = await entry.session.submit("first message")
+            assert reply == "hello back"
+            await entry.session.wait_until_idle()
+
+            # Turn completed cleanly (TurnFinished ran), desktop_config was NOT mutated
+            # before a successful write, and the disk error was surfaced as a note.
+            assert entry.busy is False
+            assert host.desktop_config == before_config
+            notes = [item.text for item in entry.transcript.items if isinstance(item, NoteItem)]
+            assert any(
+                "Could not save desktop settings" in n and "read-only disk" in n for n in notes
+            )
+        finally:
+            await host._shutdown()
+
+
+class FakeReplyLLM:
+    def __init__(self, text: str) -> None:
+        self._text = text
+        self.configured = True
+        self.model = "m"
+        self.name = "c"
+
+    async def chat(self, *_args, **_kwargs):
+        return (
+            {"role": "assistant", "content": self._text},
+            {"prompt_tokens": 10, "completion_tokens": 5},
+            "stop",
+        )
+
+    async def close(self) -> None:
+        return None

@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from ..input.commands import is_command
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -273,10 +276,14 @@ class TurnQueue:
                 self._current_task = turn_task
                 finalize: Callable[[], None] | None = None
                 cancelled = False
+                failed: Exception | None = None
                 try:
                     finalize = await turn_task
                 except asyncio.CancelledError:
                     cancelled = True
+                except Exception as exc:  # noqa: BLE001 - never let one batch kill the runner loop
+                    logger.exception("TurnQueue batch execution failed unexpectedly")
+                    failed = exc
                 finally:
                     if self._current_task is turn_task:
                         self._current_task = None
@@ -286,6 +293,13 @@ class TurnQueue:
                     for item in batch_entries:
                         if not item.completion.done():
                             item.completion.cancel()
+                    if drained or self._is_closed():
+                        break
+                    continue
+                if failed is not None:
+                    for item in batch_entries:
+                        if not item.completion.done():
+                            item.completion.set_exception(failed)
                     if drained or self._is_closed():
                         break
                     continue

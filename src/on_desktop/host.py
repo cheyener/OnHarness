@@ -15,6 +15,7 @@ controls.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import subprocess
 import sys
@@ -77,6 +78,8 @@ from .ui.theme import (
     normalize_font_size,
     resolve_palette,
 )
+
+logger = logging.getLogger(__name__)
 
 _CLEAR_CONVERSATION_COMMAND = "/clear"
 _DELETE_SESSION_COMMAND = "/delete-session"
@@ -410,8 +413,14 @@ class DesktopHost:
         self,
         *,
         workspace: str | None | object = ...,
-    ) -> None:
-        """Persist the tracked project list (and optional active workspace)."""
+        entry: _SessionEntry | None = None,
+    ) -> bool:
+        """Persist the tracked project list (and optional active workspace).
+
+        Mutates ``self.desktop_config`` only after ``save_desktop_config``
+        succeeds; disk errors are logged and surfaced non-fatally so they never
+        break turn callbacks or leave in-memory config ahead of disk.
+        """
         if workspace is ...:
             updated = replace(
                 self.desktop_config,
@@ -423,10 +432,22 @@ class DesktopHost:
                 workspace=workspace,  # type: ignore[arg-type]
                 projects=tuple(self._projects),
             )
+        try:
+            save_desktop_config(self.desktop_path, updated)
+        except OSError as exc:
+            logger.warning("Could not save desktop config %s: %s", self.desktop_path, exc)
+            target_entry = entry if entry is not None else self._entries.get(self._active_id)
+            if target_entry is not None and not target_entry.closing:
+                self._event(
+                    target_entry,
+                    add_note,
+                    f"Could not save desktop settings: {exc}",
+                )
+            return False
         self.desktop_config = updated
-        save_desktop_config(self.desktop_path, self.desktop_config)
         if self._set_desktop is not None:
             self._set_desktop(self.desktop_config)
+        return True
 
     def _snapshot(self) -> UiState:
         entry = self._entries.get(self._active_id)
@@ -998,7 +1019,7 @@ class DesktopHost:
         entry.draft = False
         workspace_key = self._track_project(session.snapshot().workspace)
         if workspace_key not in self.desktop_config.projects:
-            self._save_projects_config()
+            self._save_projects_config(entry=entry)
         for text in user_messages:
             self._event(entry, add_user, text)
         if entry.title is None and user_messages:
