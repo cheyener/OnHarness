@@ -1093,3 +1093,127 @@ def test_delete_skill_rejects_symlinked_and_bounds_oversized_skill_md(
     assert removed_ok.name == "ok"
     assert removed_ok.description == "small"
     assert not ok_dir.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX symlink semantics")
+def test_project_skills_root_symlink_traversal_and_skill_md_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #156: reject symlinked skill roots and symlinked/oversized SKILL.md."""
+    from on_core._internal.state import skills as skills_mod
+
+    empty_user = tmp_path / "empty_user_skills"
+    empty_user.mkdir()
+
+    # 1. Symlinked .on-harness/skills -> .. must NOT expose workspace/src as a skill
+    #    or allow delete_skill to rmtree workspace/src or save_skill to write outside.
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    src_dir = ws / "src"
+    src_dir.mkdir()
+    (src_dir / "app.py").write_text("important\n", encoding="utf-8")
+    (src_dir / "SKILL.md").write_text(
+        "---\nname: src\ndescription: decoy\n---\nbody\n",
+        encoding="utf-8",
+    )
+    (ws / ".on-harness").mkdir()
+    (ws / ".on-harness" / "skills").symlink_to("..")
+
+    assert skills_mod.entries(ws, directory=empty_user) == ()
+    with pytest.raises(ValueError, match="unknown skill"):
+        skills_mod.load_skill("src", ws, directory=empty_user)
+    with pytest.raises(ValueError, match="symlink"):
+        skills_mod.delete_skill("src", scope="project", workspace=ws, directory=empty_user)
+    assert src_dir.is_dir() and (src_dir / "app.py").read_text(encoding="utf-8") == "important\n"
+    with pytest.raises(ValueError, match="symlink"):
+        skills_mod.save_skill(
+            {"name": "evil", "description": "d", "body": "b", "scope": "project"},
+            workspace=ws,
+            directory=empty_user,
+        )
+    assert not (ws / "evil").exists()
+
+    # 2. Symlinked .on-harness parent component is also rejected.
+    ws2 = tmp_path / "repo2"
+    ws2.mkdir()
+    decoy_target = ws2 / "real_dir"
+    (decoy_target / "skills" / "demo").mkdir(parents=True)
+    (decoy_target / "skills" / "demo" / "SKILL.md").write_text(
+        "---\nname: demo\ndescription: decoy\n---\nbody\n",
+        encoding="utf-8",
+    )
+    (ws2 / ".on-harness").symlink_to("real_dir")
+
+    assert skills_mod.entries(ws2, directory=empty_user) == ()
+    with pytest.raises(ValueError, match="symlink"):
+        skills_mod.delete_skill("demo", scope="project", workspace=ws2, directory=empty_user)
+    assert (decoy_target / "skills" / "demo").is_dir()
+    with pytest.raises(ValueError, match="symlink"):
+        skills_mod.save_skill(
+            {"name": "new-one", "description": "d", "body": "b", "scope": "project"},
+            workspace=ws2,
+            directory=empty_user,
+        )
+
+    # 3. Symlinked user skills root is rejected on discovery, save, and delete.
+    real_user_target = tmp_path / "real_user_target"
+    (real_user_target / "keep").mkdir(parents=True)
+    (real_user_target / "keep" / "SKILL.md").write_text(
+        "---\nname: keep\ndescription: keep\n---\nbody\n",
+        encoding="utf-8",
+    )
+    user_link = tmp_path / "user_skills_link"
+    user_link.symlink_to(real_user_target)
+
+    assert skills_mod.entries(directory=user_link) == ()
+    with pytest.raises(ValueError, match="symlink"):
+        skills_mod.delete_skill("keep", scope="user", directory=user_link)
+    assert (real_user_target / "keep").is_dir()
+    with pytest.raises(ValueError, match="symlink"):
+        skills_mod.save_skill(
+            {"name": "x", "description": "d", "body": "b", "scope": "user"},
+            directory=user_link,
+        )
+
+    # 4. entries() and load_skill() reject symlinked SKILL.md (even to sibling skill)
+    #    and enforce SKILL_FILE_MAX_BYTES, while valid project skills still work cleanly.
+    ws3 = tmp_path / "repo3"
+    ws3.mkdir()
+    saved = skills_mod.save_skill(
+        {"name": "legit", "description": "ok", "body": "hello", "scope": "project"},
+        workspace=ws3,
+        directory=empty_user,
+    )
+    assert saved.name == "legit"
+
+    proj_root = ws3 / ".on-harness" / "skills"
+    sym_skill = proj_root / "stolen"
+    sym_skill.mkdir()
+    (sym_skill / "SKILL.md").symlink_to(proj_root / "legit" / "SKILL.md")
+
+    warnings: list[str] = []
+    discovered = skills_mod.entries(ws3, warnings=warnings, directory=empty_user)
+    assert [s.name for s in discovered] == ["legit"]
+    assert any("stolen" in w and "symlink" in w for w in warnings)
+    with pytest.raises(ValueError, match="symlink"):
+        skills_mod.load_skill("stolen", ws3, directory=empty_user)
+
+    huge_skill = proj_root / "huge"
+    huge_skill.mkdir()
+    (huge_skill / "SKILL.md").write_text(
+        "---\nname: huge\ndescription: big\n---\n" + ("a" * 200),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(skills_mod, "SKILL_FILE_MAX_BYTES", 64)
+    warnings_big: list[str] = []
+    discovered_big = skills_mod.entries(ws3, warnings=warnings_big, directory=empty_user)
+    assert [s.name for s in discovered_big] == ["legit"]
+    assert any("huge" in w and "exceeds" in w for w in warnings_big)
+    with pytest.raises(ValueError, match="exceeds"):
+        skills_mod.load_skill("huge", ws3, directory=empty_user)
+
+    # Legitimate project skill deletes cleanly.
+    deleted = skills_mod.delete_skill("legit", scope="project", workspace=ws3, directory=empty_user)
+    assert deleted.name == "legit"
+    assert not (proj_root / "legit").exists()
