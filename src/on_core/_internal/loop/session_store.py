@@ -15,7 +15,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from ..primitives.confined_fs import is_symlink_or_reparse, read_confined_bytes
-from ..primitives.persistence import write_json
+from ..primitives.persistence import load_json_mapping, write_json
 from .session_models import is_valid_session_id
 
 STORE_VERSION = 1
@@ -234,13 +234,18 @@ def _read_json_object(
     root: Path, path: Path, label: str, warnings: list[str]
 ) -> Mapping[str, object] | None:
     try:
-        raw = read_confined_bytes(root, path, max_bytes=MAX_RECORD_BYTES)
-        data: object = json.loads(raw.decode("utf-8-sig"))
-    except (OSError, UnicodeError, ValueError) as exc:
+        data, error = load_json_mapping(path, confined_root=root, max_bytes=MAX_RECORD_BYTES)
+    except PermissionError as exc:
         warnings.append(f"Skipped {label}: unreadable ({exc})")
         return None
-    if not isinstance(data, Mapping):
-        warnings.append(f"Skipped {label}: not a JSON object")
+    if error is not None:
+        if error == "root must be a JSON object":
+            warnings.append(f"Skipped {label}: not a JSON object")
+        else:
+            warnings.append(f"Skipped {label}: unreadable ({error})")
+        return None
+    if data is None:
+        warnings.append(f"Skipped {label}: unreadable (file not found)")
         return None
     version = data.get("version")
     if isinstance(version, bool) or not isinstance(version, int) or version != STORE_VERSION:

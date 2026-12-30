@@ -21,7 +21,7 @@ from mcp.client.stdio import DEFAULT_INHERITED_ENV_VARS, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared import exceptions as mcp_exceptions
 
-from ..primitives.persistence import write_json
+from ..primitives.persistence import load_json_mapping, write_json
 from ..primitives.shell_env import shell_environment
 
 McpTransport = Literal["stdio", "streamable_http", "sse"]
@@ -323,20 +323,19 @@ def serialize_mcp_servers(
 
 def _load_raw_mcp_document(path: Path) -> tuple[dict[str, object], dict[str, object]]:
     """Read ``mcp.json`` strictly before mutating, refusing to overwrite broken files."""
-    if not path.exists():
-        return {}, {}
-    try:
-        data: object = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeError, ValueError) as exc:
+    data, error = load_json_mapping(path)
+    if error is not None:
+        if error == "root must be a JSON object":
+            raise ValueError(
+                f"Could not save over {path.name}: root must be a JSON object. "
+                "Fix or remove it before saving."
+            )
         raise ValueError(
-            f"Could not save over {path.name}: existing file cannot be parsed ({exc}). "
-            "Fix or remove it before saving."
-        ) from exc
-    if not isinstance(data, dict):
-        raise ValueError(
-            f"Could not save over {path.name}: root must be a JSON object. "
+            f"Could not save over {path.name}: existing file cannot be parsed ({error}). "
             "Fix or remove it before saving."
         )
+    if data is None:
+        return {}, {}
     raw_servers = data.get("mcpServers")
     if raw_servers is None and "mcpServers" not in data:
         servers_map: dict[str, object] = {}
@@ -366,7 +365,7 @@ def _write_mcp_document(
     raw_servers: Mapping[str, object],
 ) -> None:
     document["mcpServers"] = dict(raw_servers)
-    write_json(path, document, mode="replace")
+    write_json(path, document, mode="replace", strict_utf8=True)
 
 
 def load_mcp_config(
@@ -377,14 +376,13 @@ def load_mcp_config(
     Missing files return empty configs with no warnings. Malformed server
     entries are skipped individually so other servers keep working.
     """
-    if not path.exists():
+    data, error = load_json_mapping(path)
+    if error is not None:
+        if error == "root must be a JSON object":
+            return (), (f"Invalid MCP config ({path.name}): root must be a JSON object",)
+        return (), (f"Could not read MCP config ({path.name}): {error}",)
+    if data is None:
         return (), ()
-    try:
-        data: object = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeError, ValueError) as exc:
-        return (), (f"Could not read MCP config ({path.name}): {exc}",)
-    if not isinstance(data, dict):
-        return (), (f"Invalid MCP config ({path.name}): root must be a JSON object",)
     try:
         return parse_mcp_config_mapping(data)
     except ValueError as exc:

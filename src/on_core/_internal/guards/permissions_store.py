@@ -6,14 +6,13 @@ wildcard matcher live in ``permissions.py``.
 
 from __future__ import annotations
 
-import json
 import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from ..actions.tools import Tool
 from ..primitives import persistence as _persistence
-from ..primitives.persistence import write_json
+from ..primitives.persistence import load_json_mapping, write_json
 from ..state.types import ApprovalMode, ToolCapability
 from .permissions import (
     CONFIG_ACTIONS,
@@ -56,17 +55,15 @@ def _parse_permissions_file(
     raw_patterns: dict[str, list[str]] | None = None,
 ) -> tuple[tuple[ShellRule, ...], bool]:
     """Read ``permissions.json`` and return ``(shell_rules, loaded_ok)``."""
-    if not path.exists():
-        return (), False
-    try:
-        raw: object = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError) as exc:
+    raw, error = load_json_mapping(path)
+    if error is not None:
         if warnings is not None:
-            warnings.append(f"permissions.json: could not load {path}: {exc}")
+            if error == "root must be a JSON object":
+                warnings.append(f"permissions.json: top-level value in {path} must be an object")
+            else:
+                warnings.append(f"permissions.json: could not load {path}: {error}")
         return (), False
-    if not isinstance(raw, Mapping):
-        if warnings is not None:
-            warnings.append(f"permissions.json: top-level value in {path} must be an object")
+    if raw is None:
         return (), False
 
     section = raw.get("shell")
@@ -218,14 +215,20 @@ def save_permissions_shell(
             f"permissions.json: could not save over {path}: "
             "it is not a readable JSON object; fix or delete it first"
         )
-    write_json(path, {"shell": normalized}, mode="merge", drop_keys=("_comment", "commands"))
+    write_json(
+        path,
+        {"shell": normalized},
+        mode="merge",
+        drop_keys=("_comment", "commands"),
+        strict_utf8=True,
+    )
     _invalidate_cache(path)
     return {key: tuple(values) for key, values in normalized.items()}
 
 
 def reset_permissions_shell(path: Path) -> dict[str, tuple[str, ...]]:
     """Reset ``permissions.json`` to built-in defaults."""
-    write_json(path, default_permissions_config(), mode="replace")
+    write_json(path, default_permissions_config(), mode="replace", strict_utf8=True)
     _invalidate_cache(path)
     return default_shell_patterns()
 
