@@ -569,8 +569,8 @@ async def test_write_and_edit_block_symlink_escape_and_toctou_swaps(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Issue #157: write/edit confine opens with dir_fd + O_NOFOLLOW inside workspace."""
-    from on_core._internal.actions.tools.files import _confined as confined_mod
     from on_core._internal.actions.tools.files import edit as edit_mod
+    from on_core._internal.primitives import confined_fs as confined_mod
 
     ws = tmp_path / "ws"
     ws.mkdir()
@@ -580,27 +580,27 @@ async def test_write_and_edit_block_symlink_escape_and_toctou_swaps(
     secret.write_text("SAFE\n", encoding="utf-8")
 
     # 1. Direct outside paths and symlinks pointing outside workspace are rejected.
-    with pytest.raises(PermissionError, match="outside workspace"):
+    with pytest.raises(PermissionError, match="outside root"):
         write_file(str(secret), "PWNED\n", workspace=ws)
-    with pytest.raises(PermissionError, match="outside workspace"):
+    with pytest.raises(PermissionError, match="outside root"):
         edit_file(str(secret), "SAFE", "PWNED", workspace=ws)
 
     leaf_escape = ws / "leaf_escape.txt"
     leaf_escape.symlink_to(secret)
-    with pytest.raises(PermissionError, match="outside workspace"):
+    with pytest.raises(PermissionError, match="outside root"):
         write_file(str(leaf_escape), "PWNED\n", workspace=ws)
-    with pytest.raises(PermissionError, match="outside workspace"):
+    with pytest.raises(PermissionError, match="outside root"):
         edit_file(str(leaf_escape), "SAFE", "PWNED", workspace=ws)
 
     broken_escape = ws / "broken_escape.txt"
     broken_escape.symlink_to(outside / "created.txt")
-    with pytest.raises(PermissionError, match="outside workspace"):
+    with pytest.raises(PermissionError, match="outside root"):
         write_file(str(broken_escape), "PWNED\n", workspace=ws)
     assert not (outside / "created.txt").exists()
 
     dir_escape = ws / "dir_escape"
     dir_escape.symlink_to(outside)
-    with pytest.raises(PermissionError, match="outside workspace"):
+    with pytest.raises(PermissionError, match="outside root"):
         write_file(str(dir_escape / "new.txt"), "PWNED\n", workspace=ws)
     assert not (outside / "new.txt").exists()
 
@@ -610,8 +610,8 @@ async def test_write_and_edit_block_symlink_escape_and_toctou_swaps(
     race_file.write_text("SAFE\n", encoding="utf-8")
     orig_resolve = confined_mod._resolve_confined_relative
 
-    def swap_leaf_after_resolve(target: Path, workspace: Path):
-        root, rel = orig_resolve(target, workspace)
+    def swap_leaf_after_resolve(target: Path, workspace: Path, **kwargs):
+        root, rel = orig_resolve(target, workspace, **kwargs)
         if target == race_file:
             race_file.unlink()
             race_file.symlink_to(secret)
@@ -635,8 +635,8 @@ async def test_write_and_edit_block_symlink_escape_and_toctou_swaps(
     sub_target = sub_dir / "secret.txt"
     sub_target.write_text("SAFE\n", encoding="utf-8")
 
-    def swap_parent_after_resolve(target: Path, workspace: Path):
-        root, rel = orig_resolve(target, workspace)
+    def swap_parent_after_resolve(target: Path, workspace: Path, **kwargs):
+        root, rel = orig_resolve(target, workspace, **kwargs)
         if target == sub_target:
             sub_target.unlink()
             sub_dir.rmdir()
@@ -726,7 +726,7 @@ def test_write_and_edit_survive_live_concurrent_toctou_race_and_edge_cases(
     import time
     import types
 
-    from on_core._internal.actions.tools.files import _confined as confined_mod
+    from on_core._internal.primitives import confined_fs as confined_mod
 
     ws = tmp_path / "proj"
     ws.mkdir()
@@ -781,9 +781,9 @@ def test_write_and_edit_survive_live_concurrent_toctou_race_and_edge_cases(
         monkeypatch.setattr(confined_mod, "_SUPPORTS_DIR_FD_NOFOLLOW", use_dir_fd)
 
         # Sibling prefix collision (/proj vs /proj2) and .. traversal are blocked.
-        with pytest.raises(PermissionError, match="outside workspace"):
+        with pytest.raises(PermissionError, match="outside root"):
             write_file(str(secret), "NO\n", workspace=ws)
-        with pytest.raises(PermissionError, match="outside workspace"):
+        with pytest.raises(PermissionError, match="outside root"):
             write_file(str(ws / "a" / ".." / ".." / "proj2" / "secret.txt"), "NO\n", workspace=ws)
 
         # Circular symlinks fail closed.

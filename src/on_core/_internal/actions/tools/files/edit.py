@@ -8,9 +8,9 @@ import os
 import stat
 from pathlib import Path
 
+from ....primitives.confined_fs import ConfinedTarget, confined_target
 from ....state.types import ToolCapability
 from .._base import SessionToolView, Tool, ToolMode, absolute_path
-from ._confined import ConfinedTarget, confined_target
 from ._line_endings import (
     compile_crlf_pattern,
     detect_uniform_fd_newline,
@@ -123,7 +123,9 @@ def edit_file(
 
     target = absolute_path(path)
     # Pin parent dir inside workspace, then read and rewrite on a single regular-file fd.
-    with confined_target(target, workspace, create_parents=False) as slot:
+    with confined_target(
+        workspace, target, allow_internal_symlinks=True, create_parents=False
+    ) as slot:
         # 1. Open once (O_RDWR + O_NOFOLLOW) and confirm it is a regular file.
         fd = slot.open_fd(os.O_RDWR | _O_NONBLOCK | _O_BINARY, dir_as_not_found=True)
         try:
@@ -279,7 +281,9 @@ def write_file(
         raise ValueError("path must not contain null characters")
     target = absolute_path(path)
     # 1. Pin (and create) parent directories inside workspace.
-    with confined_target(target, workspace, create_parents=True) as slot:
+    with confined_target(
+        workspace, target, allow_internal_symlinks=True, create_parents=True
+    ) as slot:
         # 2. Probe existing file (no symlink follow) to preserve uniform CRLF endings.
         existed, eol = _probe_existing(slot, need_eol=("\r" not in content))
         if existed and eol == "\r\n":

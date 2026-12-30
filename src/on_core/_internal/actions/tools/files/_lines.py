@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import codecs
+import os
 import re
+import stat
 import threading
 from collections.abc import Iterator
+from pathlib import Path
 from typing import BinaryIO
 
 # Streaming read chunk. Large enough to keep syscall overhead low, small
@@ -16,6 +19,26 @@ _READ_CHUNK = 64 * 1024
 # U+0085, ...) are not recognized by the byte-streaming reader.
 _NEWLINE_RE = re.compile(r"\r\n|\r|\n")
 READ_MAX_LINE_CHARS = 2_000  # truncate long lines in read to protect context
+
+
+def open_regular_read(target: Path) -> BinaryIO | None:
+    """Open ``target`` for reading only if it is a regular file.
+
+    On POSIX, O_NONBLOCK ensures a FIFO swapped in after is_file() cannot block
+    in open(2); fstat() verifies the opened descriptor is a regular file.
+    Returns ``None`` when the opened descriptor is not a regular file.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(target, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        handle = os.fdopen(fd, "rb")
+        fd = -1
+        return handle
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 class ScanCancelled(Exception):

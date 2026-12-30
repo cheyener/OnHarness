@@ -338,14 +338,16 @@ def test_skill_discovery_skips_unresolvable_path(
         )
 
     blocked = tmp_path.resolve() / blocked_name / "SKILL.md"
-    resolve = Path.resolve
+    from on_core._internal.state import skills as skills_mod
 
-    def resolve_path(path: Path, strict: bool = False) -> Path:
-        if path == blocked:
+    orig_read = skills_mod.read_confined_bytes
+
+    def fail_read(root: Path, target: Path, **kwargs):
+        if target.resolve() == blocked:
             raise PermissionError("access denied")
-        return resolve(path, strict=strict)
+        return orig_read(root, target, **kwargs)
 
-    monkeypatch.setattr(Path, "resolve", resolve_path)
+    monkeypatch.setattr(skills_mod, "read_confined_bytes", fail_read)
     assert [skill.name for skill in entries(directory=tmp_path)] == ["demo"]
     assert str(blocked) in caplog.text
 

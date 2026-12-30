@@ -9,7 +9,13 @@ from pathlib import Path
 from ....state.constants import READ_DEFAULT_LIMIT
 from ....state.types import ToolCapability
 from .._base import MAX_OUTPUT_CHARS, Tool, ToolMode, absolute_path
-from ._lines import READ_MAX_LINE_CHARS, BinaryFile, ScanCancelled, iter_file_lines
+from ._lines import (
+    READ_MAX_LINE_CHARS,
+    BinaryFile,
+    ScanCancelled,
+    iter_file_lines,
+    open_regular_read,
+)
 
 # Shared by `read` and the skill tool's file mode: one page of lines/entries.
 # One page is bounded by BOTH a line count and a character budget:
@@ -50,7 +56,10 @@ def _read_file_page(
     used = 0
 
     try:
-        with target.open("rb") as handle:
+        handle = open_regular_read(target)
+        if handle is None:
+            raise ValueError(f"Target is not a regular file: {target}")
+        with handle:
             for number, (line, oversized) in enumerate(
                 iter_file_lines(handle, scan_cancel), start=1
             ):

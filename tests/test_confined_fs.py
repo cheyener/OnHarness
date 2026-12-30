@@ -1,0 +1,147 @@
+"""Unit tests for Layer-0 confined_fs primitives and confined persistence writes."""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+from on_core._internal.primitives import confined_fs, persistence
+from on_core._internal.state import skills
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX symlink / FIFO semantics")
+def test_confined_fs_strict_vs_workspace_modes_and_fifo(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    outside = tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    (root / "real.txt").write_text("hello", encoding="utf-8")
+    (outside / "secret.txt").write_text("secret", encoding="utf-8")
+
+    # 1. Internal symlink: rejected in strict mode, allowed in workspace mode.
+    internal_link = root / "link.txt"
+    internal_link.symlink_to(root / "real.txt")
+    with pytest.raises(PermissionError, match="symlink"):
+        confined_fs.read_confined_bytes(root, internal_link, allow_internal_symlinks=False)
+    assert (
+        confined_fs.read_confined_bytes(root, internal_link, allow_internal_symlinks=True)
+        == b"hello"
+    )
+
+    # 2. External symlink: rejected in BOTH modes.
+    escape_link = root / "escape.txt"
+    escape_link.symlink_to(outside / "secret.txt")
+    with pytest.raises(PermissionError):
+        confined_fs.read_confined_bytes(root, escape_link, allow_internal_symlinks=False)
+    with pytest.raises(PermissionError):
+        confined_fs.read_confined_bytes(root, escape_link, allow_internal_symlinks=True)
+
+    # 3. Lexical ".." traversal rejected in strict mode.
+    with pytest.raises(PermissionError, match="outside root"):
+        confined_fs.read_confined_bytes(root, Path("../outside/secret.txt"))
+
+    # 4. Bounded read enforces max_bytes strictly.
+    with pytest.raises(ValueError, match="exceeds 3 bytes"):
+        confined_fs.read_confined_bytes(root, root / "real.txt", max_bytes=3)
+    assert confined_fs.read_confined_bytes(root, root / "real.txt", max_bytes=5) == b"hello"
+
+    # 5. FIFO does not block and is rejected as non-regular.
+    fifo = root / "pipe"
+    os.mkfifo(fifo)
+    with pytest.raises(ValueError, match="regular file"):
+        confined_fs.read_confined_bytes(root, fifo)
+
+    # 6. resolve_confined_dir works on missing subdirs and rejects symlinked ancestors.
+    assert confined_fs.resolve_confined_dir(root, Path("a/b")) == (root.resolve() / "a" / "b")
+    sym_dir = root / "sym_dir"
+    sym_dir.symlink_to(root / "other")
+    assert confined_fs.resolve_confined_dir(root, Path("sym_dir/sub")) is None
+    assert confined_fs.resolve_confined_dir(root, Path("../outside")) is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX symlink semantics")
+def test_persistence_confined_writes_reject_symlinks(tmp_path: Path) -> None:
+    root = tmp_path / "store"
+    outside = tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    secret = outside / "secret.json"
+    secret.write_text('{"keep": true}\n', encoding="utf-8")
+
+    # Confined write succeeds for normal nested files.
+    ok_path = root / "sub" / "item.json"
+    persistence.write_json(ok_path, {"ok": 1}, confined_root=root)
+    assert persistence.read_json_object(ok_path) == {"ok": 1}
+
+    # Confined merge updates existing file cleanly.
+    persistence.write_json(ok_path, {"extra": 2}, mode="merge", confined_root=root)
+    assert persistence.read_json_object(ok_path) == {"ok": 1, "extra": 2}
+
+    # Symlinked leaf target is rejected without touching outside secret.
+    sym_leaf = root / "sym.json"
+    sym_leaf.symlink_to(secret)
+    with pytest.raises(PermissionError, match="symlink"):
+        persistence.write_json(sym_leaf, {"evil": 1}, confined_root=root)
+    assert "keep" in secret.read_text(encoding="utf-8")
+
+    # Symlinked parent dir is rejected without touching outside dir.
+    sym_parent = root / "sym_parent"
+    sym_parent.symlink_to(outside)
+    with pytest.raises(PermissionError, match="symlink"):
+        persistence.write_text(sym_parent / "new.txt", "evil", confined_root=root)
+    assert not (outside / "new.txt").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX symlink semantics")
+def test_skills_read_bundled_file_and_agents_md_follow_unified_policy(tmp_path: Path) -> None:
+    # 1. skills.read_bundled_file strictly rejects internal symlinks.
+    skill_dir = tmp_path / "my-skill"
+    skill_dir.mkdir()
+    (skill_dir / "note.txt").write_text("ok", encoding="utf-8")
+    (skill_dir / "alias.txt").symlink_to(skill_dir / "note.txt")
+    with pytest.raises(ValueError, match="symlink"):
+        skills.read_bundled_file(skill_dir, "alias.txt", 1024)
+    _, data = skills.read_bundled_file(skill_dir, "note.txt", 1024)
+    assert data == b"ok"
+
+    # 2. AGENTS.md allows internal symlinks (e.g. AGENTS.md -> CLAUDE.md) but rejects escapes.
+    from on_core._internal.input.agent import load_project_instructions
+
+    ws = tmp_path / "ws"
+    outside = tmp_path / "outside"
+    ws.mkdir()
+    outside.mkdir()
+    (ws / "CLAUDE.md").write_text("project rule", encoding="utf-8")
+    (ws / "AGENTS.md").symlink_to(ws / "CLAUDE.md")
+    assert load_project_instructions(ws) == "project rule"
+
+    (outside / "secret.md").write_text("nope", encoding="utf-8")
+    (ws / "AGENTS.md").unlink()
+    (ws / "AGENTS.md").symlink_to(outside / "secret.md")
+    assert load_project_instructions(ws) == ""
+
+
+def test_skill_roots_skips_project_root_when_workspace_resolve_raises_oserror(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #94: OSError while resolving workspace skips project root cleanly."""
+    ws = tmp_path / "unresolvable-ws"
+    ws.mkdir()
+    user_skills = tmp_path / "user-skills"
+    user_skills.mkdir()
+
+    orig_resolve = Path.resolve
+
+    def fail_ws_resolve(self: Path, strict: bool = False) -> Path:
+        if self == ws:
+            raise OSError("permission denied")
+        return orig_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fail_ws_resolve)
+    roots = skills.skill_roots(ws, user_skills_dir=user_skills)
+    assert roots == [(user_skills, skills.SKILL_SCOPE_USER)]
+

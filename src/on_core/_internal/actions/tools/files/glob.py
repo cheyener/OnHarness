@@ -77,33 +77,17 @@ def _glob_walk(
     Traversal prunes hidden directories before descending and stops as soon
     as the page is full; memory is bounded by ``limit`` and the tree depth.
 
-    Symlinked directories are followed to preserve the contract that an
-    explicitly linked directory is searchable. An (st_dev, st_ino) visited
-    set breaks cycles; two links to the same directory are searched once,
-    the price of cycle safety.
+    Symlinked directories are not followed (matching ``grep`` and ripgrep).
     """
     results: list[str] = []
-    visited: set[tuple[int, int]] = set()
     truncated = False
     cancelled = False
 
-    for dirpath, dirnames, filenames in os.walk(base, topdown=True, followlinks=True):
+    for dirpath, dirnames, filenames in os.walk(base, topdown=True, followlinks=False):
         if scan_cancel is not None and scan_cancel.is_set():
             cancelled = True
             break
         root = Path(dirpath)
-        try:
-            stat = root.stat()
-        except OSError:
-            # Unreadable directory: do not descend, keep searching the rest.
-            dirnames[:] = []
-            continue
-        key = (stat.st_dev, stat.st_ino)
-        if key in visited:
-            # A symlink led back to a directory already being searched.
-            dirnames[:] = []
-            continue
-        visited.add(key)
 
         # Prune before descending so hidden directories are never walked.
         dirnames[:] = sorted(name for name in dirnames if hidden or not name.startswith("."))
