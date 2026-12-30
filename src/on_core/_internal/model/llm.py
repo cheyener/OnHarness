@@ -23,6 +23,7 @@ from openai import (
 from openai.types.chat import ChatCompletionChunk
 
 from ...version import DISPLAY_VERSION
+from ..primitives.persistence import sanitize_utf8_text, sanitize_utf8_value
 from ..state.config import PROVIDER_CHOICES, ConnectionInternal, infer_provider_id
 from ..state.types import AssistantMessage, ChatMessage
 
@@ -194,6 +195,7 @@ async def _consume_stream(
         if not isinstance(reasoning, str) or not reasoning:
             reasoning = getattr(delta, "reasoning", None)
         if isinstance(reasoning, str) and reasoning:
+            reasoning = sanitize_utf8_text(reasoning)
             if on_output is not None:
                 on_output()
             reasoning_parts.append(reasoning)
@@ -201,12 +203,13 @@ async def _consume_stream(
                 on_thinking(reasoning)
 
         if delta.content:
+            clean_content = sanitize_utf8_text(delta.content)
             if on_output is not None:
                 on_output()
             # Accumulate for history and forward to the UI in real time.
-            content_parts.append(delta.content)
+            content_parts.append(clean_content)
             if on_content is not None:
-                on_content(delta.content)
+                on_content(clean_content)
 
         for tc in delta.tool_calls or []:
             if on_output is not None:
@@ -216,16 +219,16 @@ async def _consume_stream(
             slot = slots.setdefault(tc.index, {"id": "", "name": "", "parts": []})
             # Keep the first id/name; arguments is the opposite: append every fragment.
             if tc.id and not slot["id"]:
-                slot["id"] = tc.id
+                slot["id"] = sanitize_utf8_text(tc.id)
             if tc.function is not None:
                 if tc.function.name and not slot["name"]:
-                    slot["name"] = tc.function.name
+                    slot["name"] = sanitize_utf8_text(tc.function.name)
                 if tc.function.arguments:
                     # Keep fragments in a list: repeated `+=` on one huge string
                     # (a large write call) copies the whole prefix on every chunk
                     # and stalls the shared asyncio event loop.
                     parts = slot["parts"]
-                    parts.append(tc.function.arguments)
+                    parts.append(sanitize_utf8_text(tc.function.arguments))
                     if on_tool_stream is not None and slot["name"]:
                         now = time.monotonic()
                         last = stream_emitted_at.get(tc.index)
@@ -829,7 +832,7 @@ class LLMClient:
             # dynamic boundary rather than falsifying types.
             kwargs: dict[str, Any] = {
                 "model": model,
-                "messages": messages,
+                "messages": sanitize_utf8_value(messages),
                 "stream": True,
             }
             if self._supports_stream_options:
@@ -841,7 +844,7 @@ class LLMClient:
             ):
                 kwargs["reasoning_effort"] = reasoning_effort
             if tools:
-                kwargs["tools"] = tools
+                kwargs["tools"] = sanitize_utf8_value(tools)
 
             try:
                 stream = await client.chat.completions.create(**kwargs)

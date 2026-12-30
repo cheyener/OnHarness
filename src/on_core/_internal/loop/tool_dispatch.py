@@ -26,6 +26,7 @@ from ..guards.permissions import (
     default_shell_rules,
 )
 from ..input.messages import Messages, append_tool_result
+from ..primitives.persistence import sanitize_utf8_text
 from ..primitives.sandbox import sandbox_status
 from ..state.constants import PARALLEL_TOOL_MAX
 from ..state.types import ApprovalMode, ToolCall, ToolPermission
@@ -232,7 +233,7 @@ async def process_one_tool_call(
         # Arguments that parse can still be nested too deeply to copy.
         event_args = copy.deepcopy(tool_args)
     except (ValueError, RecursionError) as exc:
-        result = f"Error: failed to parse tool arguments: {exc}"
+        result = sanitize_utf8_text(f"Error: failed to parse tool arguments: {exc}")
         emit_result(result)
         return tool_call_id, result
 
@@ -303,6 +304,8 @@ async def process_one_tool_call(
         except Exception as exc:  # noqa: BLE001 - post_tool_use reports the failure
             result = f"Error: {type(exc).__name__}: {exc}"
 
+        result = sanitize_utf8_text(result)
+
         # Hook: post_tool_use.
         await hooks.emit(
             PostToolUseHookEvent(
@@ -316,7 +319,7 @@ async def process_one_tool_call(
             )
         )
     except Exception as exc:  # noqa: BLE001 - never drop a tool_result
-        result = f"Error: {type(exc).__name__}: {exc}"
+        result = sanitize_utf8_text(f"Error: {type(exc).__name__}: {exc}")
     finally:
         emit_result(result)
     return tool_call_id, result
