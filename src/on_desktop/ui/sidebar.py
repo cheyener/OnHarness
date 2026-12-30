@@ -226,6 +226,7 @@ def ProjectHeader(
     on_new_chat: Callable[[str], None],
     *,
     has_busy: bool = False,
+    exists: bool = True,
     on_reveal: Callable[[str], None] | None = None,
     on_remove: Callable[[str], None] | None = None,
 ):
@@ -252,9 +253,16 @@ def ProjectHeader(
         )
     else:
         leading_icon = ft.Icon(
-            ft.Icons.FOLDER_ROUNDED if active else ft.Icons.FOLDER_OUTLINED,
+            ft.Icons.FOLDER_OFF_OUTLINED
+            if not exists
+            else (ft.Icons.FOLDER_ROUNDED if active else ft.Icons.FOLDER_OUTLINED),
             size=14,
-            color=(palette.accent if (active or header_hovered) else palette.text_tertiary),
+            color=(
+                palette.text_tertiary
+                if not exists
+                else (palette.accent if (active or header_hovered) else palette.text_tertiary)
+            ),
+            tooltip="Project folder not found" if not exists else None,
         )
 
     header_items: list[ft.Control] = [
@@ -746,6 +754,7 @@ def SidebarView(
                 toggle_group,
                 on_new_chat,
                 has_busy=any(tab.busy for tab in tabs),
+                exists=project.exists,
                 on_reveal=on_reveal_project,
                 on_remove=on_remove_project,
                 key=f"project-{raw_path}",  # pyright: ignore[reportCallIssue]

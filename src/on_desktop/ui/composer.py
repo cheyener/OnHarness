@@ -1186,6 +1186,65 @@ def _WorkspaceStrip(
     )
 
 
+def _ArchivedWorkspaceBar(
+    palette: Palette,
+    *,
+    content_width: int,
+    workspace_path: str,
+    on_delete_session: Callable[[], None] | None = None,
+) -> ft.Container:
+    """Read-only archive banner shown when a session's workspace folder is missing."""
+    label = f"Project folder not found ({workspace_path})." if workspace_path else (
+        "Project folder not found."
+    )
+    controls: list[ft.Control] = [
+        ft.Icon(ft.Icons.FOLDER_OFF_OUTLINED, size=18, color=palette.text_tertiary),
+        ft.Column(
+            [
+                ft.Text(
+                    label,
+                    size=palette.fs(13),
+                    weight=ft.FontWeight.W_600,
+                    color=palette.text,
+                    max_lines=1,
+                    overflow=ft.TextOverflow.ELLIPSIS,
+                ),
+                ft.Text(
+                    "This session is a read-only archive. You can browse history or delete it.",
+                    size=palette.fs(12),
+                    color=palette.text_secondary,
+                ),
+            ],
+            spacing=2,
+            expand=True,
+        ),
+    ]
+    if on_delete_session is not None:
+        controls.append(
+            ft.TextButton(
+                "Delete session",
+                icon=ft.Icons.DELETE_OUTLINE_ROUNDED,
+                on_click=lambda _e: on_delete_session(),
+            )
+        )
+    return ft.Container(
+        margin=ft.Margin.only(left=24, right=24, top=4, bottom=18),
+        alignment=ft.Alignment.CENTER,
+        content=ft.Container(
+            width=content_width,
+            padding=ft.Padding.symmetric(horizontal=16, vertical=14),
+            bgcolor=palette.surface,
+            border=ft.Border.all(1, palette.border),
+            border_radius=RADIUS_CARD,
+            content=ft.Row(
+                controls,
+                spacing=12,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+        ),
+    )
+
+
 @ft.component
 def ComposerView(
     palette: Palette,
@@ -1225,6 +1284,8 @@ def ComposerView(
     on_open_model_picker: Callable[[], None] | None = None,
     workspace_name: str = "",
     workspace_path: str = "",
+    workspace_missing: bool = False,
+    on_delete_session: Callable[[], None] | None = None,
     workspaces: tuple[tuple[str, str], ...] = (),
     is_draft: bool = False,
     on_select_workspace: Callable[[str], None] | None = None,
@@ -1240,6 +1301,13 @@ def ComposerView(
     sandbox_installing: bool = False,
     on_open_sandbox_settings: Callable[[], None] | None = None,
 ):
+    if workspace_missing:
+        return _ArchivedWorkspaceBar(
+            palette,
+            content_width=content_width,
+            workspace_path=workspace_path,
+            on_delete_session=on_delete_session,
+        )
     # Controlled by App so TranscriptView can render the expanded checklist as
     # an overlay above the composer; falls back to local state when standalone.
     local_checklist_expanded, set_local_checklist_expanded = ft.use_state(False)

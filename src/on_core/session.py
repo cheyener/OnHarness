@@ -381,12 +381,14 @@ class Session:
             "closed"), ``busy``, ``pending_inputs``, ``settings_editable``, and
             ``model_configured``.
         """
+        workspace_available = self._session_orchestrator.workspace_available
         return views.SessionStatusOutput(
             state=self._state,
             busy=self.busy,
             pending_inputs=self._session_orchestrator.pending_inputs,
-            settings_editable=self._state != "closed",
+            settings_editable=self._state != "closed" and workspace_available,
             model_configured=self._session_orchestrator.model_configured,
+            workspace_available=workspace_available,
         )
 
     async def wait_until_idle(self) -> None:

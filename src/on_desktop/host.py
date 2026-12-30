@@ -441,6 +441,7 @@ class DesktopHost:
             item_view = item.session.snapshot()
             item_workspace = Path(item_view.workspace)
             item_key = item_view.workspace
+            item_status = item.session.status()
             tab = SessionTab(
                 id=item.session.session_id,
                 title=item.title or "New conversation",
@@ -450,10 +451,12 @@ class DesktopHost:
                 busy=item.busy,
                 unseen=item.unseen,
                 last_active_at=item.last_active_at,
+                workspace_missing=not item_status.workspace_available,
             )
             tabs.append(tab)
             sessions_by_key.setdefault(item_key, []).append(tab)
         core_projects = self.engine.projects()
+        exists_by_key = {p.path: p.exists for p in core_projects}
         ordered_keys: list[str] = [p.path for p in core_projects]
         for key in sessions_by_key:
             if key not in ordered_keys:
@@ -476,6 +479,7 @@ class DesktopHost:
                         any(t.active for t in proj_tabs)
                         or (bool(active_ws_key) and key == active_ws_key)
                     ),
+                    exists=exists_by_key.get(key, ws_path.is_dir()),
                     sessions=proj_tabs,
                 )
             )
@@ -528,6 +532,7 @@ class DesktopHost:
                 ),
                 title="OnHarness" if not projects else "New conversation",
             )
+        active_status = entry.session.status()
         return UiState(
             **shared,
             busy=entry.busy,
@@ -536,6 +541,7 @@ class DesktopHost:
             suggestions_open=self._suggestions_open,
             workspace_name=workspace.name or str(workspace),
             workspace_path=format_workspace(workspace),
+            workspace_missing=not active_status.workspace_available,
             connection_name=view.connection_name,
             model_name=view.model,
             context_window=entry.session.context_usage().context_window,
@@ -546,7 +552,7 @@ class DesktopHost:
             checklist=view.checklist,
             tasks=view.tasks,
             tasks_now=int(time.time()),
-            pending_inputs=entry.session.status().pending_inputs,
+            pending_inputs=active_status.pending_inputs,
             # Hide usage until the conversation starts: before the first message
             # there is no real usage, only the system-prompt estimate, which would
             # otherwise show a token count before the user has said anything.
@@ -1053,6 +1059,8 @@ class DesktopHost:
             self.pick_suggestion(self._suggestions.items[self._highlight].value)
             return
         entry = self.active
+        if not entry.session.status().workspace_available:
+            return
         text = self._read_composer_text()
         if not text:
             return
@@ -1076,6 +1084,8 @@ class DesktopHost:
         if self._page != "chat":
             self.close_page()
         entry = self.active
+        if not entry.session.status().workspace_available:
+            return
         text = self._read_composer_text()
         if not text:
             return
@@ -1171,6 +1181,12 @@ class DesktopHost:
         if self._page != "chat":
             self.close_page()
         target = Path(workspace).expanduser()
+        if not target.is_dir():
+            # Never open a new draft inside a missing directory; view its archive instead.
+            matching = self._entries_for_project(self._project_key(target))
+            if matching:
+                self.switch_session(matching[0][0])
+            return
         if await self._open_session(target):
             try:
                 key = self.engine.add_project(target).path
@@ -1540,6 +1556,12 @@ class DesktopHost:
             self._set_transcript(lambda _t: entry.transcript)
         self._refresh()
         self.page.run_task(self._focus_composer)
+
+    def delete_active_session(self) -> None:
+        """Delete the active session directly (used by the read-only archive bar)."""
+        if self._closing or self._active_id not in self._entries:
+            return
+        self.request_close_session(self._active_id)
 
     def request_close_session(self, session_id: str) -> None:
         if self._closing:

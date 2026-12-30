@@ -664,6 +664,17 @@ class SessionOrchestrator:
         """Whether a queue runner or pending inputs still exist."""
         return self._turn_queue.active
 
+    @property
+    def workspace_available(self) -> bool:
+        """Whether the session's workspace directory currently exists on disk."""
+        return self.workspace.is_dir()
+
+    def _require_workspace_available(self) -> None:
+        if not self.workspace_available:
+            raise RuntimeError(
+                f"Workspace is missing ({self.workspace}); this session is a read-only archive."
+            )
+
     def submit(self, text: str) -> asyncio.Future[str | None]:
         """Queue one raw input and return a Future for its turn result.
 
@@ -673,6 +684,7 @@ class SessionOrchestrator:
         """
         if self._lifecycle_state == "closed":
             raise RuntimeError("Session is closed")
+        self._require_workspace_available()
         self._require_bridge_bound()
         if not isinstance(text, str):
             raise ValueError("input must be a string")
@@ -897,6 +909,7 @@ class SessionOrchestrator:
         Emits the result as a NoticeSessionEvent (same channel as automatic
         compaction), so the host displays a string and never formats it.
         """
+        self._require_workspace_available()
         with self._operation_scope():
             result = await summarize_messages(
                 self._messages,
@@ -909,6 +922,7 @@ class SessionOrchestrator:
 
     def switch_agent(self, name: str) -> None:
         """Switch the active profile; every built-in agent shares one template."""
+        self._require_workspace_available()
         if name not in self._agent_profiles:
             available = ", ".join(self._agent_profiles)
             raise ValueError(f"unknown agent '{name}'; available: {available}")
@@ -919,15 +933,11 @@ class SessionOrchestrator:
                 raise ValueError(
                     f"cannot switch to '{name}' mode without an active shell sandbox ({reason})"
                 )
-            if not self.workspace.is_dir():
-                raise ValueError(
-                    f"cannot switch to '{name}' mode because workspace is missing "
-                    f"({self.workspace})"
-                )
         self._agent_name = name
 
     def set_reasoning_effort(self, effort: str) -> None:
         """Change the dynamic reasoning effort for this session."""
+        self._require_workspace_available()
         if effort not in EFFORT_CHOICES:
             choices = ", ".join(EFFORT_CHOICES)
             raise ValueError(f"unknown reasoning effort '{effort}'; expected: {choices}")
@@ -940,6 +950,7 @@ class SessionOrchestrator:
         while disabled. Takes effect on the next tool call. Hosts should call
         this only when idle.
         """
+        self._require_workspace_available()
         if not isinstance(enabled, bool):
             raise ValueError("enabled must be a boolean")
         self.web_search_enabled = enabled
@@ -956,6 +967,7 @@ class SessionOrchestrator:
 
         Optionally updates the active model and context window atomically.
         """
+        self._require_workspace_available()
         if model is not None:
             if not isinstance(model, str):
                 raise TypeError("model must be a str")
@@ -1290,6 +1302,7 @@ class SessionOrchestrator:
         background: bool = False,
     ) -> str:
         """Run one isolated child session inline or as a background task."""
+        self._require_workspace_available()
         return await run_subagent_session(
             self,
             agent=agent,
