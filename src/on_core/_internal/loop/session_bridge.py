@@ -7,10 +7,13 @@ directly to ``on_event``. Request/response interactions (``on_confirm``,
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from ...events import SessionEvent
+
+logger = logging.getLogger(__name__)
 
 
 async def _deny_confirmation(name: str, args: dict[str, object]) -> bool:
@@ -35,9 +38,13 @@ class SessionBridge:
     on_local_command: Callable[[str], Awaitable[bool]] | None = None
 
     def emit(self, event: SessionEvent) -> None:
-        """Deliver one typed event to the bound sink."""
-        if self.on_event is not None:
+        """Deliver one typed event to the bound sink, isolating observer errors."""
+        if self.on_event is None:
+            return
+        try:
             self.on_event(event)
+        except Exception:  # noqa: BLE001 - host observer error must not kill core loop
+            logger.exception("session %s event sink failed on %s", self.session_id, type(event))
 
     def listens(self, event_type: type[SessionEvent]) -> bool:
         """Whether a sink is attached (one sink receives every event type)."""

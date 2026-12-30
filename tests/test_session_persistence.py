@@ -376,3 +376,51 @@ async def test_restore_missing_workspace_clamps_to_plan_mode_and_rejects_build(
         assert s_ok.snapshot().agent_name == "build"
         await s_missing.close()
         await s_ok.close()
+
+
+async def test_turn_queue_and_session_bridge_isolate_unexpected_exceptions() -> None:
+    """Issues #41 / #164: observer or batch errors never deadlock TurnQueue or abort emit."""
+    from on_core._internal.loop.session_bridge import make_session_bridge
+    from on_core.events import TurnStartedSessionEvent
+
+    # 1. SessionBridge.emit isolates observer exceptions.
+    def broken_sink(_event) -> None:
+        raise RuntimeError("ui exploded")
+
+    bridge = make_session_bridge(session_id="s1", on_event=broken_sink)
+    bridge.emit(TurnStartedSessionEvent(user_messages=("hi",)))
+
+    # 2. TurnQueue._drain settles failed batch future, drains queued items, and returns to idle.
+    started = asyncio.Event()
+    calls: list[tuple[str, ...]] = []
+
+    async def flaky_batch(batch, _is_cmd: bool):
+        texts = tuple(item.text for item in batch)
+        calls.append(texts)
+        if texts == ("boom",):
+            started.set()
+            await asyncio.sleep(0.03)
+            raise RuntimeError("unexpected batch error")
+        return lambda: [
+            item.completion.set_result("recovered")
+            for item in batch
+            if not item.completion.done()
+        ]
+
+    queue = TurnQueue(
+        execute_batch=flaky_batch,
+        is_closed=lambda: False,
+        is_busy=lambda: False,
+        local_command=lambda: None,
+        notice=lambda _msg: None,
+    )
+    fut1 = queue.enqueue("boom")
+    await started.wait()
+    fut2 = queue.enqueue("/ok")
+
+    with pytest.raises(RuntimeError, match="unexpected batch error"):
+        await asyncio.wait_for(fut1, timeout=2.0)
+    assert await asyncio.wait_for(fut2, timeout=2.0) == "recovered"
+    await asyncio.wait_for(queue.wait_until_idle(), timeout=2.0)
+    assert queue.active is False
+    assert calls == [("boom",), ("/ok",)]
