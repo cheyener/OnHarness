@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, cast
 
 import flet as ft
 
@@ -103,7 +103,7 @@ def McpPanel(
     on_delete_server: Callable[[str], Awaitable[tuple[str, bool]]] | None = None,
     on_reload: Callable[[], Awaitable[tuple[str, bool]]] | None = None,
 ):
-    editing_target, set_editing_target = ft.use_state(None)  # None | "" (new) | server name
+    editing_target, set_editing_target = ft.use_state(cast(str | None, None))  # None|""|name
     form_nonce, set_form_nonce = ft.use_state(0)
     transport, set_transport = ft.use_state("stdio")
     enabled_val, set_enabled_val = ft.use_state(False)

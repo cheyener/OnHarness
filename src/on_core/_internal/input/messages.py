@@ -593,8 +593,9 @@ def _summary_transcript(
         if _is_agent_status_message(msg):
             continue
         item: dict[str, object] = {k: v for k, v in msg.items() if k != "reasoning_content"}
-        if item.get("role") == MessageRole.TOOL and isinstance(item.get("content"), str):
-            item["content"] = _trim_tool_content(item["content"], tool_char_limit)
+        content = item.get("content")
+        if item.get("role") == MessageRole.TOOL and isinstance(content, str):
+            item["content"] = _trim_tool_content(content, tool_char_limit)
         slim.append(item)
     return json.dumps(slim, ensure_ascii=False, separators=(",", ":"))
 

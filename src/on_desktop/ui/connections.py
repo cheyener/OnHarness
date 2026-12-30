@@ -454,6 +454,7 @@ def ConnectionsPanel(
     def _open_dialog(existing: Any | None) -> None:
         if on_save is None:
             return
+        save_fn = on_save
         try:
             page = ft.context.page
         except RuntimeError:
@@ -472,13 +473,14 @@ def ConnectionsPanel(
             existing_name: str | None,
             set_default: bool,
         ) -> tuple[str, bool]:
-            message, is_error = on_save(connection, existing_name, set_default)
+            message, is_error = save_fn(connection, existing_name, set_default)
             set_status((message, is_error))
             if not is_error and existing is None and on_pick_default_model is not None:
                 saved_name = str(connection.get("name", "") or "").strip()
                 if saved_name:
                     _close()
-                    on_pick_default_model(saved_name)
+                    if on_pick_default_model is not None:
+                        on_pick_default_model(saved_name)
             return message, is_error
 
         dialog = build_connection_dialog(

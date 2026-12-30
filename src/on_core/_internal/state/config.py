@@ -413,6 +413,7 @@ def save_core_config(path: Path, config: CoreInternal) -> None:
             f"Could not save over {path.name}: existing file cannot be parsed ({error}). "
             "Fix or remove it before saving."
         )
+    raw_connections_payload = payload["connections"]
     if existing is not None:
         raw_connections = existing.get("connections")
         if isinstance(raw_connections, list):
@@ -425,8 +426,8 @@ def save_core_config(path: Path, config: CoreInternal) -> None:
                     parse_connection(item)
                 except ValueError:
                     unparsed.append(item)
-            if unparsed:
-                payload["connections"] = [*payload["connections"], *unparsed]
+            if unparsed and isinstance(raw_connections_payload, list):
+                payload["connections"] = [*raw_connections_payload, *unparsed]
     write_json(path, payload, mode="merge", strict_utf8=True)
 
 

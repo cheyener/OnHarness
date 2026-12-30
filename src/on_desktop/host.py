@@ -15,6 +15,7 @@ controls.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import os
 import subprocess
@@ -995,7 +996,9 @@ class DesktopHost:
         if not callable(center):
             return
         try:
-            await asyncio.wait_for(center(), timeout=1.0)
+            coro = center()
+            if inspect.isawaitable(coro):
+                await asyncio.wait_for(coro, timeout=1.0)
         except Exception:  # noqa: BLE001 - best-effort window positioning
             pass
 

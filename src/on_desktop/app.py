@@ -99,6 +99,7 @@ def _sandbox_notice_bar(
 @ft.component
 def App(host: DesktopHost):
     ui, set_ui = ft.use_state(host.snapshot)
+    assert ui is not None
     transcript, set_transcript = ft.use_state(Transcript([]))
     desktop, set_desktop = ft.use_state(host.desktop_config)
     core, set_core = ft.use_state(host.core_config)
@@ -167,14 +168,17 @@ def App(host: DesktopHost):
         lambda field: setattr(host, "composer_input", field),
         [host],
     )
-    pick_workspace = ft.use_callback(
-        lambda: host.page.run_task(host.pick_workspace),
-        [host],
-    )
-    new_chat = ft.use_callback(
-        lambda workspace=None: host.page.run_task(host.new_chat, workspace),
-        [host],
-    )
+    def _pick_workspace() -> None:
+        host.page.run_task(host.pick_workspace)
+
+    def _new_chat(workspace: str | None = None) -> None:
+        host.page.run_task(host.new_chat, workspace)
+
+    def _install_sandbox() -> None:
+        host.page.run_task(host.install_sandbox)
+
+    pick_workspace = ft.use_callback(_pick_workspace, [host])
+    new_chat = ft.use_callback(_new_chat, [host])
     open_sandbox_settings = ft.use_callback(
         lambda: host.open_settings(panel=SettingsPanel.PERMISSIONS),
         [host],
@@ -221,7 +225,7 @@ def App(host: DesktopHost):
             sandbox=ui.sandbox,
             sandbox_installing=ui.sandbox_installing,
             sandbox_install_message=ui.sandbox_install_message,
-            on_install_sandbox=lambda: host.page.run_task(host.install_sandbox),
+            on_install_sandbox=_install_sandbox,
             on_save_permissions=host.save_permissions,
             on_reload_permissions=host.reload_permissions,
             on_preview_shell_permission=host.preview_shell_permission,
@@ -235,7 +239,7 @@ def App(host: DesktopHost):
         content = TranscriptView(
             transcript.items,
             palette,
-            key=f"transcript-{ui.active_session_id}",
+            key=f"transcript-{ui.active_session_id}",  # pyright: ignore[reportCallIssue]
             content_width=content_width,
             markdown=desktop.markdown,
             preview_chars=desktop.tool_result_preview_chars,

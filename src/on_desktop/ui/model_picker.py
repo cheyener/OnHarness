@@ -196,7 +196,7 @@ def _quota_strip(
         content: ft.Control = _join_cells(skeleton_cells)
     elif windows:
         cells: list[ft.Container] = []
-        for win in windows:
+        for win in list(windows):
             raw_label = str(getattr(win, "label", "") or "")
             label = _QUOTA_DISPLAY_LABELS.get(raw_label, raw_label)
             pct = float(getattr(win, "percent", 0.0) or 0.0)

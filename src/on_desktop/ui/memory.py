@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from typing import Any, cast
 
 import flet as ft
 
@@ -341,7 +341,7 @@ def MemoryPanel(
     on_refresh: Callable[[], tuple[str, bool]] | None = None,
 ):
     # Editing target: None = list only, "" = new memory, id = edit.
-    editing, set_editing = ft.use_state(None)
+    editing, set_editing = ft.use_state(cast(str | None, None))
     content_seed, set_content_seed = ft.use_state("")
     tags_seed, set_tags_seed = ft.use_state("")
     kind_val, set_kind_val = ft.use_state("fact")
@@ -594,14 +594,14 @@ def MemoryPanel(
             content_seed,
             hint="A short, self-contained note.",
             multiline=True,
-            on_change=lambda e: set_content_seed(e.control.value or ""),
+            on_change=lambda e: set_content_seed(getattr(e.control, "value", "") or ""),
         )
         tags_field = compact_input(
             palette,
             "memory-tags",
             tags_seed,
             hint="testing, workflow (comma-separated)",
-            on_change=lambda e: set_tags_seed(e.control.value or ""),
+            on_change=lambda e: set_tags_seed(getattr(e.control, "value", "") or ""),
         )
         field_map.update(content=content_field, tags=tags_field)
         title = "Edit memory" if seeded is not None else "New memory"

@@ -21,7 +21,7 @@ from .theme import Palette, mono_style
 def _outlined_button(
     palette: Palette,
     label: str,
-    on_click: Callable[[object], None],
+    on_click: Callable[[object], object],
     *,
     subtle: bool = False,
     disabled: bool = False,
@@ -427,7 +427,7 @@ def build_new_project_dialog(
     initial_location: str,
     initial_tooltip: str,
     can_browse: bool,
-    on_browse: Callable[[], None],
+    on_browse: Callable[[], object],
     on_submit: Callable[[str], None],
     on_cancel: Callable[[], None],
     on_update: Callable[[], None],

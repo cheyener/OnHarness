@@ -552,7 +552,7 @@ def _EffortMenu(
     row_height = 36
     menu_width = 224
 
-    items: list[ft.Control] = [
+    items: list[ft.PopupMenuItem] = [
         ft.PopupMenuItem(
             height=34,
             padding=0,
@@ -684,14 +684,14 @@ def ComposerInput(
     # Uncontrolled on purpose: keep live text untouched across re-renders so
     # switching mode/connection/web/effort or IME composition never resets it.
     text_ref = ft.use_ref(seed_text)
-    submit_ref: ft.Ref[Callable[[], None] | None] = ft.use_ref(None)
-    change_ref: ft.Ref[Callable[[str], None] | None] = ft.use_ref(None)
-    register_ref: ft.Ref[Callable[[ft.TextField], None] | None] = ft.use_ref(None)
+    submit_ref = ft.use_ref(lambda: on_submit)
+    change_ref = ft.use_ref(cast(Callable[[str], None] | None, None))
+    register_ref = ft.use_ref(cast(Callable[[ft.TextField], None] | None, None))
     submit_ref.current = on_submit
     change_ref.current = on_change
     register_ref.current = register
 
-    def _handle_change(e: ft.ControlEvent) -> None:
+    def _handle_change(e: ft.Event[ft.TextField]) -> None:
         val = str(e.control.value or "")
         text_ref.current = val
         if change_ref.current is not None:
@@ -1332,9 +1332,9 @@ def ComposerView(
         else:
             set_local_tasks_expanded(lambda cur: not cur)
 
-    submit_ref: ft.Ref[Callable[[], None] | None] = ft.use_ref(None)
-    change_ref: ft.Ref[Callable[[str], None] | None] = ft.use_ref(None)
-    register_ref: ft.Ref[Callable[[ft.TextField], None] | None] = ft.use_ref(None)
+    submit_ref = ft.use_ref(lambda: on_send)
+    change_ref = ft.use_ref(cast(Callable[[str], None] | None, None))
+    register_ref = ft.use_ref(cast(Callable[[ft.TextField], None] | None, None))
     # Text submission always goes through on_send (starts a turn when idle or
     # queues input while running); the Stop button calls on_stop directly.
     submit_ref.current = on_send

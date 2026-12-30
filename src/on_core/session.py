@@ -312,7 +312,7 @@ class Session:
             raise RuntimeError("Session is already started")
         confirm_adapter = _adapt_confirm(on_confirm)
         confirm_fallback = (
-            (lambda name, args: confirm_adapter(name, args, "", "", ""))
+            (lambda name, args: confirm_adapter(name, args, "", "", "", ()))
             if confirm_adapter is not None
             else None
         )

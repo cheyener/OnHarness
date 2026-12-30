@@ -118,7 +118,7 @@ def _rule_text_field(
     key: str,
     data: str,
     hint_text: str,
-    on_change: Callable[[object], None],
+    on_change: Callable[[ft.Event[ft.TextField]], object],
     on_submit: Callable[[object], None] | None = None,
 ) -> ft.TextField:
     return ft.TextField(
@@ -156,7 +156,7 @@ def _ProbeField(palette: Palette, on_change: Callable[[str], None]):
             key="perm-probe",
             data="perm-probe",
             hint_text="Test a shell command across Plan / Build (e.g. git push --force)…",
-            on_change=lambda e: on_change(str(e.control.value or "")),
+            on_change=lambda e: on_change(str(getattr(e.control, "value", "") or "")),
         )
     )
 
@@ -423,10 +423,10 @@ def PermissionsPanel(
 
     last_saved_ref = ft.use_ref(saved_commands)
     force_sync_ref = ft.use_ref(False)
-    add_field_ref: ft.Ref[ft.TextField | None] = ft.use_ref(None)
-    probe_handler_ref: ft.Ref[Callable[[str], None] | None] = ft.use_ref(None)
+    add_field_ref = ft.use_ref(cast(ft.TextField | None, None))
+    probe_handler_ref = ft.use_ref(cast(Callable[[str], None] | None, None))
     probe_handler_ref.current = set_probe_cmd
-    add_submit_ref: ft.Ref[Callable[[], None] | None] = ft.use_ref(None)
+    add_submit_ref = ft.use_ref(lambda: cast(Callable[[], None] | None, None))
 
     on_probe_change = ft.use_callback(
         lambda val: (
@@ -579,7 +579,7 @@ def PermissionsPanel(
         )
 
     # --- Shell rule editor card ---
-    _bucket_title, bucket_help, add_hint = _BUCKET_META[bucket]
+    _bucket_title, bucket_help, add_hint = _BUCKET_META[contracts.PermissionAction(bucket)]
     entries = draft.get(bucket, ())
     rule_rows: list[ft.Control] = []
     for idx, pattern in enumerate(entries):

@@ -62,7 +62,7 @@ class TurnQueue:
         self._notice = notice
         self._pending: deque[QueuedInput] = deque()
         self._runner_task: asyncio.Task[None] | None = None
-        self._current_task: asyncio.Task[None] | None = None
+        self._current_task: asyncio.Task[Callable[[], None] | None] | None = None
         self._idle_event = asyncio.Event()
         self._idle_event.set()
         self._not_busy_event = asyncio.Event()
@@ -164,7 +164,7 @@ class TurnQueue:
         self.discard_pending()
         self._not_busy_event.set()
         current_task = asyncio.current_task()
-        background_tasks: list[asyncio.Task[None]] = []
+        background_tasks: list[asyncio.Task[Callable[[], None] | None] | asyncio.Task[None]] = []
         for task in (self._current_task, self._runner_task):
             if task is not None and task is not current_task and not task.done():
                 task.cancel()

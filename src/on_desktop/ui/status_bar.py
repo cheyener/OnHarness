@@ -41,7 +41,7 @@ def _percent(ratio: float) -> str:
     return "<1%" if 0 < ratio < 0.01 else f"{ratio * 100:.0f}%"
 
 
-def _cache_percent(value: object) -> str:
+def _cache_percent(value: float) -> str:
     """Format a cache-hit ratio without rounding sub-100% values up to 100%."""
     ratio = max(0.0, min(1.0, float(value)))
     if ratio >= 1.0:

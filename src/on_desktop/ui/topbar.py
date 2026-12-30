@@ -73,7 +73,7 @@ def _NewSessionButton(palette: Palette, on_click: Callable[[], None]):
 
 
 @ft.component
-def _TopBarMenu(palette: Palette, items: list[ft.Control]):
+def _TopBarMenu(palette: Palette, items: list[ft.PopupMenuItem]):
     """Subtle icon-only menu trigger in the top bar."""
     hovered, hover = _use_hover()
     return ft.PopupMenuButton(
@@ -132,7 +132,7 @@ def TopBarView(
         if show_expand and on_toggle_sidebar is not None
         else ft.Container(width=28)
     )
-    menu_items: list[ft.Control] = []
+    menu_items: list[ft.PopupMenuItem] = []
     if on_open_settings is not None:
         menu_items.append(
             ft.PopupMenuItem(

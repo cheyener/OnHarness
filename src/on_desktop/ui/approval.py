@@ -500,7 +500,7 @@ def _edit_diff(
         )
         left_text, right_text = old_norm, new_norm
         left_label, right_label = "Requested text", "Replacement"
-    elif count == 0:
+    elif count == 0 or file_text is None:
         warnings.append(
             _warning(
                 "The requested text was not found in the current file; "

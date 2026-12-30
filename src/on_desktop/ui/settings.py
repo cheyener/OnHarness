@@ -589,7 +589,7 @@ def SettingsView(
             description="Adjust interface text size.",
             controls=[
                 ft.Column(
-                    [
+                    list[ft.Control]([
                         ft.Text(
                             "Font size",
                             size=palette.fs(12.5),
@@ -605,12 +605,12 @@ def SettingsView(
                                 )
                                 for choice in FONT_SIZE_CHOICES
                             ],
-                            selected=[normalize_font_size(desktop.font_size)],
+                            selected={normalize_font_size(desktop.font_size)},
                             show_selected_icon=False,
                             style=seg_style,
                             on_change=font_size_changed,
                         ),
-                    ],
+                    ]),
                     spacing=8,
                     tight=True,
                 ),

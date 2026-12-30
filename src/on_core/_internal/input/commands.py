@@ -12,6 +12,7 @@ tokens (emails, decorators, handles, punctuation) are never rejected.
 
 from __future__ import annotations
 
+import inspect
 import os
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -228,7 +229,9 @@ def build_input_interpreter(
     async def clear() -> InputOutcome:
         cancel_tasks = getattr(host, "cancel_background_tasks", None)
         if callable(cancel_tasks):
-            await cancel_tasks()
+            result = cancel_tasks()
+            if inspect.isawaitable(result):
+                await result
         host.clear_conversation()
         return InputOutcome(note="Conversation cleared")
 

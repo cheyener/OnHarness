@@ -282,7 +282,7 @@ def compact_input(
     password: bool = False,
     read_only: bool = False,
     key: str | None = None,
-    on_change: Callable[[object], None] | None = None,
+    on_change: Callable[[ft.Event[ft.TextField]], object] | None = None,
 ) -> ft.TextField:
     """Compact full-width input without oversized Material floating labels."""
     text_color = palette.text_secondary if read_only else palette.text
@@ -436,7 +436,7 @@ def icon_action_button(
     icon: ft.IconData,
     *,
     tooltip: str,
-    on_click: Callable[[object], None] | None = None,
+    on_click: Callable[[object], object] | None = None,
     disabled: bool = False,
     color: str | None = None,
     data: str | None = None,
@@ -589,7 +589,7 @@ def setting_switch(
     palette: Palette,
     *,
     value: bool,
-    on_change: Callable[[object], object] | None,
+    on_change: Callable[[ft.Event[ft.Switch]], object] | None,
     label: str | None = None,
     disabled: bool = False,
     scale: float | None = None,

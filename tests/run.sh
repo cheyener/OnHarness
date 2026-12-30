@@ -15,10 +15,17 @@ run_lint() {
   python -m ruff check --config tests/ruff.toml src tests
 }
 
+run_typecheck() {
+  local python_exe
+  python_exe="$(python -c 'import sys; print(sys.executable)')"
+  python -m pyright --pythonpath "$python_exe"
+}
+
 case "$command" in
   all)
     run_test
     run_lint
+    run_typecheck
     ;;
   test)
     run_test "$@"
@@ -26,8 +33,11 @@ case "$command" in
   lint)
     run_lint
     ;;
+  typecheck)
+    run_typecheck
+    ;;
   *)
-    echo "Usage: tests/run.sh [all|test|lint] [extra args]" >&2
+    echo "Usage: tests/run.sh [all|test|lint|typecheck] [extra args]" >&2
     exit 2
     ;;
 esac

@@ -469,7 +469,7 @@ def _change_preview(
     else:
         # A write is all additions: one full-width pane reads better than an
         # empty Removed column and keeps the wider measure.
-        panes = [
+        panes: list[ft.Control] = [
             _diff_pane(
                 "Added",
                 added,
@@ -835,7 +835,7 @@ def ToolGroupView(group: ToolGroup, palette: Palette, preview_chars: int):
     if not group.calls:
         return ft.Container()
     card_bg = palette.surface if palette.is_dark else palette.surface_raised
-    cards = [
+    cards: list[ft.Control] = [
         ft.Container(
             content=ToolCallView(
                 call,

@@ -10,7 +10,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypedDict
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx2
@@ -129,6 +129,12 @@ def _transient_retry(exc: Exception, attempt: int) -> tuple[str, float] | None:
     return reason, delay
 
 
+class _ToolCallSlot(TypedDict):
+    id: str
+    name: str
+    parts: list[str]
+
+
 async def _consume_stream(
     stream: AsyncIterator[ChatCompletionChunk],
     on_content: Callable[[str], None] | None = None,
@@ -161,7 +167,7 @@ async def _consume_stream(
     """
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
-    slots: dict[int, dict[str, str]] = {}
+    slots: dict[int, _ToolCallSlot] = {}
     usage: dict[str, int] | None = None
     finish_reason: str | None = None
     stream_emitted_at: dict[int, float] = {}
