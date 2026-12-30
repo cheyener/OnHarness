@@ -196,13 +196,8 @@ class DesktopHost:
         restored: Sequence[RestoredSessionOutput] = (),
         startup_warnings: Sequence[str] = (),
         persist: bool = True,
-        fallback_workspace: Path,
     ) -> None:
-        """Seed from restored entries; mount() opens a fresh in-memory draft.
-
-        ``fallback_workspace`` is where that fresh conversation is created
-        (and where restoration falls back when a saved workspace vanished).
-        """
+        """Seed from restored entries; mount() shows the welcome screen until a project opens."""
         self.page = page
         self.engine = engine
         self._entries: dict[str, _SessionEntry] = {}
@@ -230,7 +225,6 @@ class DesktopHost:
             self._track_project(entry.session.snapshot().workspace)
         self.composer_input: ft.TextField | None = None
         self._persist = bool(persist)
-        self._fallback_workspace = fallback_workspace
         self._startup_warnings: list[str] = [
             warning
             for warning in startup_warnings

@@ -387,15 +387,15 @@ class SessionOrchestrator:
             )
 
     def _select_initial_agent(self, requested: str) -> str:
-        """Pick the startup agent, clamping build -> plan when sandbox is unavailable."""
-        sb_enabled = sandbox_status().enabled
+        """Pick startup agent, clamping build -> plan if sandbox or workspace is missing."""
+        can_build = sandbox_status().enabled and self.workspace.is_dir()
         profiles = self._agent_profiles
         if requested in profiles:
-            needs_sandbox = profiles[requested].approval is ApprovalMode.BUILD
-            if needs_sandbox and not sb_enabled and "plan" in profiles:
+            needs_build = profiles[requested].approval is ApprovalMode.BUILD
+            if needs_build and not can_build and "plan" in profiles:
                 return "plan"
             return requested
-        if "build" in profiles and sb_enabled:
+        if "build" in profiles and can_build:
             return "build"
         if "plan" in profiles:
             return "plan"
@@ -918,6 +918,11 @@ class SessionOrchestrator:
                 reason = sb.reason or "unavailable on this host"
                 raise ValueError(
                     f"cannot switch to '{name}' mode without an active shell sandbox ({reason})"
+                )
+            if not self.workspace.is_dir():
+                raise ValueError(
+                    f"cannot switch to '{name}' mode because workspace is missing "
+                    f"({self.workspace})"
                 )
         self._agent_name = name
 

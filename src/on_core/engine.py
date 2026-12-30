@@ -840,22 +840,17 @@ class Engine:
             )
         )
 
-    def restore_sessions(
-        self,
-        fallback_workspace: Path | str | None = None,
-    ) -> views.RestoreSessionsOutput:
+    def restore_sessions(self) -> views.RestoreSessionsOutput:
         """Load and restore all persisted sessions from disk in creation order.
 
         Corrupt or unsupported records are skipped with a warning and left
         untouched on disk. If a non-closed :class:`Session` with the same
         ``session_id`` is already tracked by this ``Engine``, that live
-        instance is reused instead of creating a duplicate handle. Newly
-        restored sessions are in ``created`` state until
+        instance is reused instead of creating a duplicate handle. When a
+        saved session's original workspace no longer exists, the session keeps
+        its original path, is clamped to ``plan`` mode, and emits a warning.
+        Newly restored sessions are in ``created`` state until
         ``await session.start(...)`` is called.
-
-        Args:
-            fallback_workspace: Directory used when a saved session's original
-                workspace no longer exists.
 
         Returns:
             :class:`views.RestoreSessionsOutput` containing:
@@ -865,7 +860,6 @@ class Engine:
             - ``warnings``: ``tuple[str, ...]`` of non-fatal restore notices.
         """
         self._require_running()
-        fallback = Path(fallback_workspace).expanduser() if fallback_workspace is not None else None
         warnings: list[str] = []
         sessions_dir = self._paths.sessions_dir
         order = _session_store.discover_session_ids(sessions_dir)
@@ -882,16 +876,20 @@ class Engine:
                 sessions.append(_restored_session_view(existing, metadata))
                 continue
 
-            if not workspace.is_dir() and fallback is not None:
+            workspace_missing = not workspace.is_dir()
+            if workspace_missing:
                 warnings.append(
                     f"Workspace for saved session {session_id} is "
-                    f"missing ({workspace}); using {fallback}."
+                    f"missing ({workspace}); restored in plan mode."
                 )
-                workspace = fallback
 
             try:
                 state = _session.decode_archive(archive)
-                state = replace(state, workspace=Path(workspace).expanduser())
+                state = replace(
+                    state,
+                    workspace=Path(workspace).expanduser(),
+                    agent="plan" if workspace_missing else state.agent,
+                )
                 runtime = self._create_session_orchestrator(state)
                 session = self._wrap(runtime)
             except Exception as exc:  # noqa: BLE001 - skip one bad archive

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from pathlib import Path
 
 from on_core import Engine, Session
 
@@ -25,14 +24,11 @@ class RestoredSessionOutput:
     last_active_at: float = 0.0
 
 
-def load_restored(
-    engine: Engine,
-    fallback_workspace: Path,
-) -> tuple[list[RestoredSessionOutput], list[str]]:
+def load_restored(engine: Engine) -> tuple[list[RestoredSessionOutput], list[str]]:
     """Restore every valid session: ``(sessions, warnings)``."""
     warnings: list[str] = []
     try:
-        result = engine.restore_sessions(fallback_workspace=fallback_workspace)
+        result = engine.restore_sessions()
     except Exception as exc:  # noqa: BLE001 - start empty on store failure
         warnings.append(f"Could not read saved sessions: {type(exc).__name__}: {exc}")
         return [], warnings

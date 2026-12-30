@@ -73,7 +73,6 @@ async def test_desktop_host_respects_persist_flag(tmp_path: Path) -> None:
             DesktopConfig(),
             fallback_root / "desktop.json",
             persist=False,
-            fallback_workspace=ws,
         )
         try:
             assert host._persist is False
@@ -98,7 +97,6 @@ async def test_concurrent_tool_progress_and_saved_results(
             engine,
             DesktopConfig(),
             tmp_path / "desktop.json",
-            fallback_workspace=tmp_path,
         )
         try:
             await host.mount()
@@ -148,7 +146,6 @@ async def test_desktop_host_memory_cache_invalidates_via_subscribe(tmp_path: Pat
             engine,
             DesktopConfig(),
             root / "desktop.json",
-            fallback_workspace=ws,
         )
         try:
             await host.mount()
@@ -186,7 +183,6 @@ async def test_desktop_host_ask_user_returns_typed_response(
             engine,
             DesktopConfig(),
             root / "desktop.json",
-            fallback_workspace=ws,
         )
         try:
             await host.mount()
@@ -241,7 +237,6 @@ async def test_desktop_host_confirm_tool_serializes_with_ask_user(
             engine,
             DesktopConfig(),
             root / "desktop.json",
-            fallback_workspace=ws,
         )
         try:
             await host.mount()
@@ -291,7 +286,6 @@ async def test_desktop_host_confirm_tool_resets_waiting_if_dialog_build_fails(
             engine,
             DesktopConfig(),
             root / "desktop.json",
-            fallback_workspace=ws,
         )
         try:
             await host.mount()
@@ -345,7 +339,6 @@ async def test_desktop_host_pick_workspace_confirms_before_activating(
             engine,
             DesktopConfig(),
             root / "desktop.json",
-            fallback_workspace=initial_ws,
         )
         try:
             await host.mount()
@@ -383,16 +376,12 @@ async def test_desktop_host_loads_user_skills_without_active_project(
         "---\nname: demo-skill\ndescription: User skill visible without a project\n---\n\nBody.\n",
         encoding="utf-8",
     )
-    fallback_ws = tmp_path / "fallback"
-    fallback_ws.mkdir()
-
     async with Engine(data_dir=data_dir) as engine:
         host = DesktopHost(
             FakePage(),  # type: ignore[arg-type]
             engine,
             DesktopConfig(),
             data_dir / "desktop.json",
-            fallback_workspace=fallback_ws,
         )
         try:
             await host.mount()
@@ -523,7 +512,6 @@ async def test_desktop_host_open_model_picker_works_imperatively(
             engine,
             DesktopConfig(),
             root / "desktop.json",
-            fallback_workspace=ws,
         )
         try:
             await host.mount()
@@ -813,7 +801,6 @@ async def test_delete_session_lands_on_blank_draft_and_ignores_draft(tmp_path: P
             engine,
             DesktopConfig(),
             root / "desktop.json",
-            fallback_workspace=ws,
         )
         try:
             await host.mount()
@@ -876,7 +863,6 @@ async def test_open_settings_dismisses_chat_autocomplete(tmp_path: Path, draft: 
             engine,
             DesktopConfig(),
             tmp_path / "desktop.json",
-            fallback_workspace=tmp_path,
         )
         try:
             await host.mount()
@@ -922,7 +908,6 @@ async def test_clicking_active_sidebar_row_returns_to_chat_from_settings(
             engine,
             DesktopConfig(),
             root / "desktop.json",
-            fallback_workspace=ws,
         )
         try:
             await host.mount()
@@ -950,7 +935,6 @@ async def test_desktop_host_starts_without_default_project_and_clears_on_last_re
             engine,
             DesktopConfig(),
             desktop_path,
-            fallback_workspace=ws,
         )
         try:
             await host.mount()
@@ -1049,7 +1033,6 @@ async def test_desktop_host_build_mode_gated_by_sandbox(
             engine,
             DesktopConfig(),
             root / "desktop.json",
-            fallback_workspace=ws,
         )
         try:
             await host.mount()
@@ -1140,7 +1123,6 @@ async def test_desktop_host_auto_installs_windows_sandbox_on_bind(
             engine,
             DesktopConfig(),
             root / "desktop.json",
-            fallback_workspace=ws,
         )
         try:
             await host.mount()
@@ -1166,7 +1148,6 @@ async def test_desktop_host_dedups_sandbox_startup_warning(tmp_path: Path) -> No
                 "Shell sandbox unavailable (missing). Only plan mode is available.",
                 "Skipped corrupt session abc",
             ],
-            fallback_workspace=ws,
         )
         try:
             assert host._startup_warnings == ["Skipped corrupt session abc"]
@@ -1219,7 +1200,6 @@ async def test_desktop_host_install_sandbox_shutdown_and_retry_stress(
             engine,
             DesktopConfig(),
             root / "desktop.json",
-            fallback_workspace=ws,
         )
         await host.mount()
         t1 = asyncio.create_task(host.install_sandbox())
@@ -1255,7 +1235,6 @@ async def test_desktop_host_install_sandbox_shutdown_and_retry_stress(
             engine,
             DesktopConfig(),
             tmp_path / "desktop2" / "desktop.json",
-            fallback_workspace=ws,
         )
         try:
             await host.mount()
