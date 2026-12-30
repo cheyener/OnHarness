@@ -593,7 +593,6 @@ async def test_desktop_host_tasks_event_clear_and_remove_project(tmp_path: Path)
             DesktopConfig(workspace=str(ws), projects=(str(ws),)),
             tmp_path / "data" / "desktop.json",
             persist=False,
-            fallback_workspace=ws,
         )
         await host.mount()
         await host.new_chat(ws)

@@ -414,16 +414,15 @@ def main() -> None:
         # restorable. Restore policy lives in .restore, lifecycle in .host.
         engine, desktop_path, desktop_config = boot_state.pop(id(page), None) or _prepare_runtime()
 
-        # Only used by restore_sessions if a saved session's folder vanished;
-        # launch never auto-opens or tracks a default project.
-        fallback_workspace = Path.home()
-
+        # Do not substitute Path.home() when a saved session's folder vanished:
+        # Engine.restore_sessions() keeps the original path clamped to plan mode
+        # so the home directory never becomes a silent Build-mode workspace.
         startup_warnings = [
             warning
             for warning in await engine.start()
             if not warning.startswith("Shell sandbox ")
         ]
-        restored, warnings = load_restored(engine, fallback_workspace)
+        restored, warnings = load_restored(engine)
         warnings = [*startup_warnings, *warnings]
         host = DesktopHost(
             page,
@@ -432,7 +431,6 @@ def main() -> None:
             desktop_path,
             restored=restored,
             startup_warnings=warnings,
-            fallback_workspace=fallback_workspace,
         )
         await host.mount()
         page.render(App, host=host)

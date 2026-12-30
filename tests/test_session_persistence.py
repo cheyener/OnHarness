@@ -53,13 +53,13 @@ def test_session_archive_round_trip_and_validation(tmp_path: Path) -> None:
         decode_archive({"version": 999})
 
 
-async def test_session_persistence_order_restore_dedup_and_fallback(tmp_path: Path) -> None:
+async def test_session_persistence_order_restore_dedup_and_missing_workspace(
+    tmp_path: Path,
+) -> None:
     ws_a = tmp_path / "ws-a"
     ws_b = tmp_path / "ws-b"
-    fallback = tmp_path / "fallback"
     ws_a.mkdir()
     ws_b.mkdir()
-    fallback.mkdir()
 
     async with Engine() as engine:
         s1 = engine.create_session(ws_a)
@@ -96,14 +96,17 @@ async def test_session_persistence_order_restore_dedup_and_fallback(tmp_path: Pa
     legacy_index = json.dumps({"version": 999, "order": ["future"]})
     idx_path.write_text(legacy_index, encoding="utf-8")
 
-    # Remove ws_b so fallback_workspace is exercised.
+    # Remove ws_b so missing-workspace restoration is exercised (no fallback substitution).
     ws_b.rmdir()
 
     async with Engine() as reopened:
-        result = reopened.restore_sessions(fallback_workspace=fallback)
+        result = reopened.restore_sessions()
         assert [item.session.session_id for item in result.sessions] == [id2, id1]
         assert [item.metadata["title"] for item in result.sessions] == ["Second", "First (updated)"]
-        assert Path(result.sessions[0].session.snapshot().workspace) == fallback.resolve()
+        missing_session = result.sessions[0].session
+        assert Path(missing_session.snapshot().workspace) == ws_b.resolve()
+        assert missing_session.snapshot().agent_name == "plan"
+        assert any(id2 in w and "plan mode" in w for w in result.warnings)
         assert any(bad_id in w for w in result.warnings)
 
         # Saving and deleting never create, overwrite, or depend on index.json.
@@ -309,3 +312,67 @@ def test_write_json_handles_unpaired_surrogates_and_preserves_error_types(
     bad_value = tmp_path / "bad_value.json"
     with pytest.raises(ValueError, match="could not serialize bad_value.json"):
         _persistence.write_json(bad_value, cycle)
+
+
+async def test_restore_missing_workspace_clamps_to_plan_mode_and_rejects_build(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #172: missing workspace keeps original path, clamps to plan, and blocks build."""
+    import shutil
+
+    from on_core._internal.loop import session_orchestrator, tool_dispatch
+    from on_core._internal.primitives.sandbox import SandboxStatus
+    from on_desktop.restore import load_restored
+    from on_desktop.state.transcript import Transcript
+    from on_desktop.state.transcript_codec import encode_transcript
+
+    up = SandboxStatus(enabled=True, backend="seatbelt")
+    monkeypatch.setattr(session_orchestrator, "sandbox_status", lambda: up)
+    monkeypatch.setattr(tool_dispatch, "sandbox_status", lambda: up)
+
+    data = tmp_path / "data"
+    proj_deleted = tmp_path / "proj_deleted"
+    proj_alive = tmp_path / "proj_alive"
+    proj_deleted.mkdir()
+    proj_alive.mkdir()
+
+    async with Engine(data_dir=data) as engine:
+        engine.save_connection(views.ConnectionInput(name="c", api_key="k", default_model="m"))
+        s_del = engine.create_session(proj_deleted)
+        s_alive = engine.create_session(proj_alive)
+        assert s_del.snapshot().agent_name == "build"
+        assert s_alive.snapshot().agent_name == "build"
+        engine.save_session(
+            s_del,
+            metadata={"title": "Deleted", "transcript": encode_transcript(Transcript(items=[]))},
+        )
+        engine.save_session(
+            s_alive,
+            metadata={"title": "Alive", "transcript": encode_transcript(Transcript(items=[]))},
+        )
+        del_id, alive_id = s_del.session_id, s_alive.session_id
+        await s_del.close()
+        await s_alive.close()
+
+    shutil.rmtree(proj_deleted)
+
+    async with Engine(data_dir=data) as engine_desktop:
+        restored_items, warnings = load_restored(engine_desktop)
+        by_id = {item.session.session_id: item.session for item in restored_items}
+        s_missing = by_id[del_id]
+        s_ok = by_id[alive_id]
+
+        assert Path(s_missing.snapshot().workspace) == proj_deleted.resolve()
+        assert Path(s_missing.snapshot().workspace) != Path.home().resolve()
+        assert s_missing.snapshot().agent_name == "plan"
+        assert s_missing.snapshot().approval_mode == "plan"
+        assert any(del_id in w and "plan mode" in w for w in warnings)
+        with pytest.raises(ValueError, match="workspace is missing"):
+            s_missing.switch_agent("build")
+
+        # Alive project keeps its saved build mode untouched.
+        assert Path(s_ok.snapshot().workspace) == proj_alive.resolve()
+        assert s_ok.snapshot().agent_name == "build"
+        await s_missing.close()
+        await s_ok.close()
