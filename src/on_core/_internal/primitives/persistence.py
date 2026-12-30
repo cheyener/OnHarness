@@ -168,6 +168,25 @@ class DataPaths:
 _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
 
+def normalize_project_path(value: object) -> str:
+    """Return a canonical absolute project path string; reject empty/relative values."""
+    if isinstance(value, Path):
+        raw = str(value)
+    elif isinstance(value, str):
+        raw = value.strip()
+    else:
+        raise ValueError("project must be an absolute path string")
+    if not raw:
+        raise ValueError("project is required")
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        raise ValueError("project must be an absolute path")
+    try:
+        return str(path.resolve())
+    except OSError:
+        return str(path)
+
+
 def sanitize_utf8_text(text: str) -> str:
     """Replace unpaired UTF-16 surrogates with U+FFFD so ``text`` is valid UTF-8."""
     if text.isascii():
@@ -214,16 +233,54 @@ def sanitize_utf8_value(value: object) -> object:
     return value
 
 
+def load_json_mapping(
+    path: Path,
+    *,
+    confined_root: Path | None = None,
+    max_bytes: int | None = None,
+) -> tuple[Mapping[str, object] | None, str | None]:
+    """Read one JSON object with ``utf-8-sig`` (BOM-safe) and optional confinement.
+
+    Returns:
+      - ``(None, None)``: file does not exist
+      - ``(mapping, None)``: valid JSON object
+      - ``(None, error_message)``: unreadable, invalid UTF-8/JSON, or non-object root
+
+    When ``confined_root`` is set, confinement ``PermissionError`` (symlink /
+    escape) propagates loudly so callers cannot mistake an attack for a missing
+    file.
+    """
+    try:
+        if confined_root is not None:
+            raw_bytes = read_confined_bytes(confined_root, path, max_bytes=max_bytes)
+            text = raw_bytes.decode("utf-8-sig")
+        else:
+            if not path.exists():
+                return None, None
+            if max_bytes is not None and path.stat().st_size > max_bytes:
+                return None, f"{path.name} exceeds {max_bytes} bytes"
+            text = path.read_text(encoding="utf-8-sig")
+        data: object = json.loads(text)
+    except FileNotFoundError:
+        return None, None
+    except PermissionError:
+        if confined_root is not None:
+            raise
+        return None, f"permission denied reading {path.name}"
+    except (OSError, UnicodeError, ValueError) as exc:
+        return None, str(exc)
+    if not isinstance(data, Mapping):
+        return None, "root must be a JSON object"
+    return data, None
+
+
 def read_json_object(path: Path) -> Mapping[str, object] | None:
     """Return a JSON object at ``path``, or None when unreadable/invalid.
 
     A leading UTF-8 BOM, which some Windows editors add, is ignored.
     """
-    try:
-        data: object = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeError, ValueError):
-        return None
-    return data if isinstance(data, Mapping) else None
+    data, error = load_json_mapping(path)
+    return data if error is None else None
 
 
 def write_json(
@@ -234,6 +291,7 @@ def write_json(
     drop_keys: Sequence[str] = (),
     max_bytes: int | None = None,
     confined_root: Path | None = None,
+    strict_utf8: bool = False,
 ) -> None:
     """Write one JSON document atomically (``0600`` file, ``0700`` dir).
 
@@ -241,12 +299,16 @@ def write_json(
 
     - ``replace``: write ``payload`` as the whole document.
     - ``merge``: merge ``payload`` into the existing JSON object, preserving
-      unknown top-level keys; an unreadable existing file is treated as empty.
+      unknown top-level keys; refuses to overwrite an existing unreadable or
+      corrupt JSON file (raises ``ValueError``).
     - ``create``: write only when the file does not exist yet.
 
     ``drop_keys`` removes those top-level keys after combining. When
     ``confined_root`` is set, parent directories and the target leaf are
-    verified without following symlinks via ``confined_fs``.
+    verified without following symlinks via ``confined_fs``. When
+    ``strict_utf8=True``, unpaired UTF-16 surrogates raise ``ValueError``
+    instead of falling back to JSON ``\\uXXXX`` escapes (reserve ``False`` for
+    records that must round-trip real non-UTF-8 Linux filesystem paths).
     """
     if mode not in ("replace", "merge", "create"):
         raise ValueError(f"unknown persistence write mode: {mode!r}")
@@ -257,19 +319,12 @@ def write_json(
         return
 
     if mode == "merge":
-        existing: Mapping[str, object] | None = None
-        if confined_root is not None:
-            try:
-                raw_bytes = read_confined_bytes(confined_root, path)
-                loaded: object = json.loads(raw_bytes.decode("utf-8-sig"))
-                if isinstance(loaded, Mapping):
-                    existing = loaded
-            except FileNotFoundError:
-                existing = None
-            except (OSError, UnicodeError, ValueError):
-                existing = None
-        else:
-            existing = read_json_object(path)
+        existing, error = load_json_mapping(path, confined_root=confined_root)
+        if error is not None:
+            raise ValueError(
+                f"Could not save over {path.name}: existing file cannot be parsed ({error}). "
+                "Fix or remove it before saving."
+            )
         document: dict[str, object] = dict(existing) if existing is not None else {}
         document.update(payload)
     else:
@@ -286,9 +341,13 @@ def write_json(
 
     try:
         data = text.encode("utf-8")
-    except UnicodeEncodeError:
-        # Unpaired surrogates (e.g. \ud800 or surrogate-escaped filenames)
-        # cannot be UTF-8 encoded verbatim; fall back to JSON \uXXXX escapes.
+    except UnicodeEncodeError as exc:
+        if strict_utf8:
+            raise ValueError(
+                f"{path.name} contains invalid UTF-8 surrogate characters"
+            ) from exc
+        # Unpaired surrogates (e.g. surrogate-escaped Linux filenames) cannot
+        # be UTF-8 encoded verbatim; fall back to JSON \uXXXX escapes.
         data = (json.dumps(document, ensure_ascii=True, indent=2) + "\n").encode("utf-8")
 
     if max_bytes is not None and len(data) > max_bytes:

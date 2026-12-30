@@ -587,3 +587,64 @@ async def test_non_openai_empty_base_url_never_targets_openai(tmp_path: Path) ->
     client = LLMClient(ds, model="deepseek-chat")
     assert client.configured is False
     assert client._client is None
+
+
+def test_config_json_bom_corrupt_and_unparsed_entries_preserved(tmp_path: Path) -> None:
+    """Issue #161 & Gate 2: BOM loads, corrupt JSON refuses overwrite, bad entries stay intact."""
+    import json
+
+    from on_core._internal.primitives import persistence
+    from on_core._internal.state.config import ConfigStore, load_core_config
+
+    cfg_path = tmp_path / "config.json"
+
+    # 1. UTF-8 BOM config.json loads cleanly and preserves connections + unparsed entries.
+    raw_doc = {
+        "connections": [
+            {
+                "name": "good",
+                "provider": "openai",
+                "base_url": "https://api.openai.com/v1",
+                "api_key": "sk-good",
+                "default_model": "gpt-5",
+            },
+            {"name": "broken", "provider": "custom", "base_url": "", "api_key": "sk-keep"},
+        ],
+        "default_connection": "good",
+        "compact_at_percent": 70,
+        "custom_top_level": {"keep": True},
+    }
+    cfg_path.write_bytes(b"\xef\xbb\xbf" + json.dumps(raw_doc).encode("utf-8"))
+
+    loaded = load_core_config(cfg_path)
+    assert [c.name for c in loaded.connections] == ["good"]
+    assert loaded.default_connection == "good"
+
+    store = ConfigStore(cfg_path)
+    store.update(compact_at_percent=75)
+    after = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert after["compact_at_percent"] == 75
+    assert after["custom_top_level"] == {"keep": True}
+    assert [c["name"] for c in after["connections"]] == ["good", "broken"]
+    assert after["connections"][1]["api_key"] == "sk-keep"
+
+    # 2. Corrupt JSON refuses overwrite instead of wiping saved API keys.
+    bad_text = '{"connections": [{"name": "a",}],}'
+    cfg_path.write_text(bad_text, encoding="utf-8")
+    corrupt_store = ConfigStore(cfg_path)
+    with pytest.raises(ValueError, match="cannot be parsed"):
+        corrupt_store.update(compact_at_percent=77)
+    assert cfg_path.read_text(encoding="utf-8") == bad_text
+
+    # 3. load_json_mapping, strict_utf8, and normalize_project_path.
+    assert persistence.load_json_mapping(tmp_path / "missing.json") == (None, None)
+    data, err = persistence.load_json_mapping(cfg_path)
+    assert data is None and err is not None
+    with pytest.raises(ValueError, match="surrogate"):
+        persistence.write_json(tmp_path / "strict.json", {"x": "\ud800"}, strict_utf8=True)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    assert persistence.normalize_project_path(f"  {proj}/  ") == str(proj.resolve())
+    with pytest.raises(ValueError, match="absolute"):
+        persistence.normalize_project_path("relative/path")
+

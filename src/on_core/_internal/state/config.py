@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlparse
 
-from ..primitives.persistence import write_json
+from ..primitives.persistence import load_json_mapping, write_json
 from .constants import (
     COMPACT_PERCENT_DEFAULT,
     COMPACT_PERCENT_MAX,
@@ -393,19 +392,40 @@ def update_core_config(
 
 
 def load_core_config(path: Path) -> CoreInternal:
-    """Load core config from the user JSON file, falling back to defaults."""
-    try:
-        data: object = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return CoreInternal()
-    if not isinstance(data, dict):
+    """Load core config from the user JSON file (BOM-safe), falling back to defaults."""
+    data, error = load_json_mapping(path)
+    if error is not None or data is None:
         return CoreInternal()
     return CoreInternal.from_mapping(data)
 
 
 def save_core_config(path: Path, config: CoreInternal) -> None:
-    """Write core fields to the user JSON file, preserving unrelated keys."""
-    write_json(path, config.to_mapping(), mode="merge")
+    """Write core fields to the user JSON file, preserving unrelated keys and bad entries.
+
+    Refuses to overwrite an existing unreadable/corrupt ``config.json`` (#161).
+    """
+    payload = config.to_mapping()
+    existing, error = load_json_mapping(path)
+    if error is not None:
+        raise ValueError(
+            f"Could not save over {path.name}: existing file cannot be parsed ({error}). "
+            "Fix or remove it before saving."
+        )
+    if existing is not None:
+        raw_connections = existing.get("connections")
+        if isinstance(raw_connections, list):
+            unparsed: list[object] = []
+            for item in raw_connections:
+                if not isinstance(item, Mapping):
+                    unparsed.append(item)
+                    continue
+                try:
+                    parse_connection(item)
+                except ValueError:
+                    unparsed.append(item)
+            if unparsed:
+                payload["connections"] = [*payload["connections"], *unparsed]
+    write_json(path, payload, mode="merge", strict_utf8=True)
 
 
 class ConfigStore:

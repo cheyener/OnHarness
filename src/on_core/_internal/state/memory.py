@@ -133,21 +133,12 @@ def parse_scope(value: object) -> MemoryScope:
 
 def normalize_project(value: object) -> str:
     """Return a canonical absolute project path; reject empty/relative values."""
-    if isinstance(value, Path):
-        raw = str(value)
-    elif isinstance(value, str):
-        raw = value.strip()
-    else:
-        raise ValueError("project must be an absolute path string")
-    if not raw:
-        raise ValueError("project is required for project-scoped memories")
-    path = Path(raw).expanduser()
-    if not path.is_absolute():
-        raise ValueError("project must be an absolute path")
     try:
-        return str(path.resolve())
-    except OSError:
-        return str(path)
+        return _persistence.normalize_project_path(value)
+    except ValueError as exc:
+        if str(exc) == "project is required":
+            raise ValueError("project is required for project-scoped memories") from exc
+        raise
 
 
 def project_memories_dir(workspace: str | Path) -> Path:
@@ -612,6 +603,7 @@ def write_entry(directory: Path, entry: MemoryEntry) -> None:
             encode_record(entry),
             mode="replace",
             confined_root=confined_root,
+            strict_utf8=True,
         )
     except PermissionError as exc:
         raise ValueError(str(exc)) from exc

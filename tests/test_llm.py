@@ -427,9 +427,33 @@ async def test_unpaired_surrogates_sanitized_at_stream_tool_and_chat_gates(tmp_p
                 default_model="m",
             )
         )
-        # memory.py stays untouched; raw surrogate in memory still cannot crash the session.
-        engine.save_memory(
-            views.MemoryInput(content="remember bad \ud800 marker", tags=("tag\udfff",))
+        # memory.py enforces strict_utf8=True (matching skills), rejecting new surrogates on write.
+        with pytest.raises(ValueError, match="surrogate"):
+            engine.save_memory(
+                views.MemoryInput(content="remember bad \ud800 marker", tags=("tag\udfff",))
+            )
+        # Seed a legacy on-disk memory JSON with \ud800; egress gate still keeps sessions working.
+        mem_dir = data / "memories"
+        mem_dir.mkdir(parents=True, exist_ok=True)
+        (mem_dir / "abcdef012345.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "id": "abcdef012345",
+                    "content": "remember bad \ud800 marker",
+                    "scope": "user",
+                    "project": "",
+                    "kind": "fact",
+                    "tags": [],
+                    "pinned": True,
+                    "source": "manual",
+                    "source_session_id": "",
+                    "created_at": 1.0,
+                    "updated_at": 1.0,
+                },
+                ensure_ascii=True,
+            ),
+            encoding="utf-8",
         )
 
         session = engine.create_session(ws)
