@@ -29,16 +29,31 @@ SIDEBAR_WIDTH = 248
 # Each platform pairs one crisp UI sans-serif with explicit CJK fallbacks so
 # Flutter on Windows never falls back to serif SimSun or jagged Courier New.
 if sys.platform == "darwin":
+    # Helvetica Neue for body copy; Avenir Next for headings — both Apple
+    # classics, close enough to feel like one family, distinct enough to
+    # carry hierarchy. Menlo for code and technical metadata.
     UI_FONT = "Helvetica Neue"
     UI_FONT_FALLBACK: list[str] = ["PingFang SC", "Hiragino Sans GB"]
+    DISPLAY_FONT = "Avenir Next"
+    DISPLAY_FONT_FALLBACK: list[str] = [
+        "Helvetica Neue",
+        "PingFang SC",
+        "Hiragino Sans GB",
+    ]
     MONO_FONT = "Menlo"
     MONO_FALLBACK: list[str] = ["SF Mono", "Monaco", "PingFang SC", "monospace"]
 elif sys.platform == "win32":
+    # Segoe UI Variable Display gives headings a slightly more optical size;
+    # Cascadia Mono is the modern Windows terminal face with Consolas fallback.
     UI_FONT = "Segoe UI"
     UI_FONT_FALLBACK = ["Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI Emoji"]
-    MONO_FONT = "Consolas"
-    MONO_FALLBACK = ["Cascadia Mono", "Microsoft YaHei UI", "Microsoft YaHei", "monospace"]
+    DISPLAY_FONT = "Segoe UI Variable Display"
+    DISPLAY_FONT_FALLBACK = ["Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei"]
+    MONO_FONT = "Cascadia Mono"
+    MONO_FALLBACK = ["Consolas", "Microsoft YaHei UI", "Microsoft YaHei", "monospace"]
 else:
+    # Noto Sans Display for headings, Noto Sans for body, JetBrains Mono when
+    # installed with Noto Sans Mono / Ubuntu Mono / DejaVu as fallbacks.
     UI_FONT = "Noto Sans"
     UI_FONT_FALLBACK = [
         "Noto Sans CJK SC",
@@ -46,11 +61,20 @@ else:
         "DejaVu Sans",
         "Liberation Sans",
     ]
-    MONO_FONT = "DejaVu Sans Mono"
+    DISPLAY_FONT = "Noto Sans Display"
+    DISPLAY_FONT_FALLBACK = [
+        "Noto Sans",
+        "Noto Sans CJK SC",
+        "WenQuanYi Micro Hei",
+        "DejaVu Sans",
+        "Liberation Sans",
+    ]
+    MONO_FONT = "JetBrains Mono"
     MONO_FALLBACK = [
         "Noto Sans Mono",
         "Ubuntu Mono",
         "Liberation Mono",
+        "DejaVu Sans Mono",
         "Noto Sans CJK SC",
         "monospace",
     ]
@@ -299,23 +323,27 @@ def popover_shadow(palette: Palette) -> ft.BoxShadow:
 
 
 def segmented_button_style(palette: Palette) -> ft.ButtonStyle:
-    """Sharp flat segmented button style aligned with technical hairlines."""
+    """Flat segmented control matching the quiet settings selector style."""
     return ft.ButtonStyle(
-        shape=ft.RoundedRectangleBorder(radius=RADIUS_CONTROL),
+        shape=ft.RoundedRectangleBorder(radius=RADIUS_CONTROL - 1),
         side=ft.BorderSide(1, palette.border),
         elevation=0,
-        padding=ft.Padding.symmetric(horizontal=14, vertical=8.5),
+        padding=ft.Padding.symmetric(horizontal=14, vertical=7.5),
         bgcolor={
-            ft.ControlState.SELECTED: palette.accent_soft,
+            ft.ControlState.SELECTED: (
+                palette.surface_raised if palette.is_dark else palette.surface
+            ),
             ft.ControlState.HOVERED: palette.surface_hover,
-            ft.ControlState.DEFAULT: palette.surface,
+            ft.ControlState.DEFAULT: (
+                palette.code_bg if palette.is_dark else palette.surface_raised
+            ),
         },
         color={
-            ft.ControlState.SELECTED: palette.accent,
+            ft.ControlState.SELECTED: palette.text,
             ft.ControlState.DEFAULT: palette.text_secondary,
         },
         icon_color={
-            ft.ControlState.SELECTED: palette.accent,
+            ft.ControlState.SELECTED: palette.text,
             ft.ControlState.DEFAULT: palette.text_tertiary,
         },
         text_style={
@@ -331,7 +359,7 @@ def segmented_button_style(palette: Palette) -> ft.ButtonStyle:
                 weight=ft.FontWeight.W_500,
             ),
         },
-        overlay_color=ft.Colors.with_opacity(0.05, palette.accent),
+        overlay_color=ft.Colors.with_opacity(0.04, palette.text),
     )
 
 
