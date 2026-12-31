@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO
 
+from ....primitives.confined_fs import PinnedRoot, relative_to_root, verify_pinned_root
 from ....primitives.sandbox import wrap_command, wrap_windows_shell
 from ....primitives.shell_env import shell_environment
 
@@ -550,6 +551,22 @@ def _shell_argv(command: str, env: dict[str, str]) -> tuple[str, ...]:
 # ===========================================================================
 
 
+def _is_within_pinned_root(path: Path, workspace_pin: PinnedRoot) -> tuple[bool, bool]:
+    """Return ``(within_root, is_exact_root)`` using filesystem identity (#137/#200)."""
+    pinned_path = workspace_pin.path
+    if path == pinned_path:
+        return True, True
+    resolved = path.resolve(strict=False)
+    if resolved == pinned_path:
+        return True, True
+    rel = relative_to_root(resolved, pinned_path)
+    if rel is None:
+        return False, False
+    # Re-verify pin in case relative_to_root fell back to os.stat(pinned_path).
+    verify_pinned_root(workspace_pin)
+    return True, (not rel.parts)
+
+
 async def run_local_shell(
     command: str,
     cwd: Path,
@@ -557,6 +574,7 @@ async def run_local_shell(
     *,
     spill_path: Path | None = None,
     writable_roots: Sequence[Path] | None = None,
+    workspace_pin: PinnedRoot | None = None,
 ) -> ShellResult:
     """Run one command in the local shell inside the active OS sandbox.
 
@@ -574,7 +592,33 @@ async def run_local_shell(
     # uses taskkill /T instead. The environment is the cached login-shell
     # snapshot (or the inherited environment on Windows / when disabled).
     env = await shell_environment()
-    roots = writable_roots or (cwd,)
+    roots: Sequence[Path | PinnedRoot]
+    win_cwd: Path | PinnedRoot
+    if workspace_pin is not None:
+        pinned_path = verify_pinned_root(workspace_pin)
+        if writable_roots is None:
+            roots = (workspace_pin,)
+        else:
+            validated_roots: list[Path | PinnedRoot] = []
+            for root in writable_roots:
+                within, is_exact_root = _is_within_pinned_root(root, workspace_pin)
+                if not within:
+                    raise PermissionError(
+                        f"Writable root is outside pinned workspace: {root}"
+                    )
+                validated_roots.append(workspace_pin if is_exact_root else root)
+            roots = tuple(validated_roots)
+        within_cwd, cwd_is_exact_root = _is_within_pinned_root(cwd, workspace_pin)
+        if not within_cwd:
+            raise PermissionError(f"Working directory is outside pinned workspace: {cwd}")
+        if cwd_is_exact_root:
+            cwd = pinned_path
+            win_cwd = workspace_pin
+        else:
+            win_cwd = cwd
+    else:
+        roots = writable_roots or (cwd,)
+        win_cwd = cwd
     kwargs = {
         "cwd": cwd,
         # Non-interactive contract: never inherit the harness's fd 0, so a
@@ -589,7 +633,7 @@ async def run_local_shell(
 
     # --- Windows shell execution (MXC ProcessContainer sandbox) ---
     if sys.platform == "win32":
-        argv, extra_env = wrap_windows_shell(command, cwd, roots)
+        argv, extra_env = wrap_windows_shell(command, win_cwd, roots)
         kwargs["env"] = {**env, **extra_env}
         proc = await asyncio.create_subprocess_exec(*argv, **kwargs)
     # --- POSIX shell execution (macOS Seatbelt / Linux bwrap sandbox) ---

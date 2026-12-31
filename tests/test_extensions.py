@@ -1400,3 +1400,113 @@ def test_list_skill_structure_skips_symlinks_before_file_checks(
     structure = skills_mod.list_skill_structure(skill_dir)
     assert structure.entries == ("real.txt",)
     assert link not in checked
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX symlinks")
+def test_memory_write_rejects_swapped_workspace_root(tmp_path: Path) -> None:
+    """Issue #200: memory_write refuses to write into a swapped workspace symlink."""
+    from on_core._internal.primitives.confined_fs import pin_directory
+    from on_core._internal.state import memory as memory_mod
+
+    ws = tmp_path / "ws"
+    ws_real = tmp_path / "ws.real"
+    victim = tmp_path / "victim"
+    user_dir = tmp_path / "user_memories"
+    ws.mkdir()
+    victim.mkdir()
+    user_dir.mkdir()
+
+    pin = pin_directory(ws)
+    assert pin is not None
+
+    ws.rename(ws_real)
+    ws.symlink_to(victim)
+
+    with pytest.raises(ValueError, match="Root directory"):
+        memory_mod.create_agent(
+            user_dir,
+            "sess-1",
+            pin.path,
+            {"scope": "project", "content": "escaped memory"},
+            workspace_pin=pin,
+        )
+    assert not (victim / ".on-harness").exists()
+
+    # Read path (_load_combined / load_entries) and delete_entry also fail closed.
+    victim_mem_dir = victim / ".on-harness" / "memories"
+    victim_mem_dir.mkdir(parents=True)
+    victim_entry = memory_mod.MemoryEntry(
+        id="deadbeef1234",
+        scope=memory_mod.MemoryScope.PROJECT,
+        project=str(victim.resolve()),
+        content="secret victim memory",
+        kind=memory_mod.MemoryKind.FACT,
+        tags=(),
+        pinned=False,
+        source=memory_mod.MemorySource.AGENT,
+        source_session_id="sess-v",
+        created_at=1.0,
+        updated_at=1.0,
+    )
+    memory_mod.write_entry(victim_mem_dir, victim_entry)
+    with pytest.raises(ValueError, match="Root directory"):
+        memory_mod._load_combined(user_dir, workspace=pin.path, workspace_pin=pin)
+    with pytest.raises(ValueError, match="Root directory"):
+        memory_mod.load_entries(
+            pin.path / ".on-harness" / "memories",
+            expected_scope=memory_mod.MemoryScope.PROJECT,
+            expected_project=str(pin.path),
+            workspace_pin=pin,
+        )
+    with pytest.raises(ValueError, match="Root directory"):
+        memory_mod.delete_entry(
+            pin.path / ".on-harness" / "memories",
+            victim_entry.id,
+            workspace=pin.path,
+            root_pin=pin,
+        )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX symlinks")
+def test_load_entries_with_pin_skips_symlinked_memories_dir_without_iterdir(
+    tmp_path: Path,
+) -> None:
+    """Issue #157/#200: symlinked .on-harness/memories is skipped before listing victim names."""
+    from on_core._internal.primitives.confined_fs import pin_directory
+    from on_core._internal.state import memory as memory_mod
+
+    ws = tmp_path / "ws"
+    victim = tmp_path / "victim"
+    ws.mkdir()
+    victim.mkdir()
+    victim_entry = memory_mod.MemoryEntry(
+        id="cafebabe1234",
+        scope=memory_mod.MemoryScope.PROJECT,
+        project=str(victim.resolve()),
+        content="secret",
+        kind=memory_mod.MemoryKind.FACT,
+        tags=(),
+        pinned=False,
+        source=memory_mod.MemorySource.AGENT,
+        source_session_id="sess-v",
+        created_at=1.0,
+        updated_at=1.0,
+    )
+    memory_mod.write_entry(victim, victim_entry)
+    (ws / ".on-harness").mkdir()
+    (ws / ".on-harness" / "memories").symlink_to(victim)
+
+    pin = pin_directory(ws)
+    assert pin is not None
+
+    entries, warnings = memory_mod.load_entries(
+        pin.path / ".on-harness" / "memories",
+        expected_scope=memory_mod.MemoryScope.PROJECT,
+        expected_project=str(pin.path),
+        workspace_pin=pin,
+    )
+    assert entries == ()
+    assert len(warnings) == 1
+    assert "must not contain symlinks" in warnings[0]
+    assert "cafebabe1234" not in warnings[0]
+

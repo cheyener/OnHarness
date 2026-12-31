@@ -14,6 +14,8 @@ import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
+from .confined_fs import PinnedRoot, verify_pinned_root
+
 _PROBE_TIMEOUT_S = 3.0
 _FIXED_SANDBOX_EXEC = Path("/usr/bin/sandbox-exec")
 _FIXED_TRUE = Path("/usr/bin/true")
@@ -43,19 +45,25 @@ def _escape_sbpl_string(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def _dedupe_resolved(paths: Sequence[Path | str]) -> tuple[Path, ...]:
+def _dedupe_resolved(paths: Sequence[Path | str | PinnedRoot]) -> tuple[Path, ...]:
     seen: set[str] = set()
     result: list[Path] = []
     for raw in paths:
-        text = str(raw).strip()
-        if any(ch in text for ch in ("\0", "\n", "\r")):
-            raise ValueError(f"unsupported control character in sandbox path: {raw!r}")
-        if not text:
-            continue
-        try:
-            resolved = Path(text).expanduser().resolve()
-        except OSError:
-            continue
+        if isinstance(raw, PinnedRoot):
+            resolved = verify_pinned_root(raw)
+            text = str(resolved)
+            if any(ch in text for ch in ("\0", "\n", "\r")):
+                raise ValueError(f"unsupported control character in sandbox path: {raw!r}")
+        else:
+            text = str(raw).strip()
+            if any(ch in text for ch in ("\0", "\n", "\r")):
+                raise ValueError(f"unsupported control character in sandbox path: {raw!r}")
+            if not text:
+                continue
+            try:
+                resolved = Path(text).expanduser().resolve()
+            except OSError:
+                continue
         key = str(resolved)
         if key not in seen:
             seen.add(key)
@@ -84,12 +92,54 @@ def macos_temp_writable_dirs() -> tuple[Path, ...]:
 # ---------------------------------------------------------------------------
 
 
-def seatbelt_profile(writable_dirs: Sequence[Path | str]) -> str:
+def _protected_unlink_literals(
+    writable_dirs: Sequence[Path],
+    temp_roots: Sequence[Path],
+) -> tuple[Path, ...]:
+    """Return workspace roots and temp-resident ancestors to shield from rename/unlink."""
+    seen: set[str] = set()
+    protected: list[Path] = []
+    temp_set = set(temp_roots)
+    for directory in writable_dirs:
+        if directory in temp_set:
+            continue
+        key = str(directory)
+        if key not in seen:
+            seen.add(key)
+            protected.append(directory)
+        for temp_root in temp_roots:
+            if directory.is_relative_to(temp_root):
+                cur = directory.parent
+                while cur != temp_root and cur != cur.parent:
+                    cur_key = str(cur)
+                    if cur_key not in seen:
+                        seen.add(cur_key)
+                        protected.append(cur)
+                    cur = cur.parent
+    return tuple(protected)
+
+
+def _build_seatbelt_profile(
+    resolved_writable: Sequence[Path],
+    resolved_protected: Sequence[Path] = (),
+) -> str:
+    subpaths = [f'  (subpath "{_escape_sbpl_string(str(d))}")' for d in resolved_writable]
+    lines = [*_PROFILE_HEADER, *subpaths, ")"]
+    for protected in resolved_protected:
+        lines.append(f'(deny file-write-unlink (literal "{_escape_sbpl_string(str(protected))}"))')
+    return "\n".join(lines)
+
+
+def seatbelt_profile(
+    writable_dirs: Sequence[Path | str | PinnedRoot],
+    *,
+    protected_dirs: Sequence[Path | str | PinnedRoot] = (),
+) -> str:
     """Build an SBPL profile allowing reads/network and limiting writes."""
-    subpaths = [
-        f'  (subpath "{_escape_sbpl_string(str(d))}")' for d in _dedupe_resolved(writable_dirs)
-    ]
-    return "\n".join((*_PROFILE_HEADER, *subpaths, ")"))
+    return _build_seatbelt_profile(
+        _dedupe_resolved(writable_dirs),
+        _dedupe_resolved(protected_dirs),
+    )
 
 
 def probe_seatbelt() -> tuple[bool, str, str | None]:
@@ -117,8 +167,17 @@ def probe_seatbelt() -> tuple[bool, str, str | None]:
 def wrap_seatbelt(
     executable: str,
     argv: Sequence[str],
-    writable_dirs: Sequence[Path | str],
+    writable_dirs: Sequence[Path | str | PinnedRoot],
 ) -> tuple[str, ...]:
     """Wrap a POSIX command argv with ``sandbox-exec -p <profile>``."""
-    roots = (*macos_temp_writable_dirs(), *writable_dirs)
-    return (executable, "-p", seatbelt_profile(roots), *argv)
+    temp_roots = macos_temp_writable_dirs()
+    resolved_dirs = _dedupe_resolved(writable_dirs)
+    protected = _protected_unlink_literals(resolved_dirs, temp_roots)
+    seen: set[str] = set()
+    roots: list[Path] = []
+    for directory in (*temp_roots, *resolved_dirs):
+        key = str(directory)
+        if key not in seen:
+            seen.add(key)
+            roots.append(directory)
+    return (executable, "-p", _build_seatbelt_profile(roots, protected), *argv)

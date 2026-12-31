@@ -17,10 +17,12 @@ from on_core.contracts import MemoryKind, MemoryScope, MemorySource
 
 from ..primitives import persistence as _persistence
 from ..primitives.confined_fs import (
+    PinnedRoot,
     confined_target,
     is_symlink_or_reparse,
     read_confined_bytes,
     resolve_confined_dir,
+    verify_pinned_root,
 )
 from .constants import (
     MEMORY_CONTENT_MAX_CHARS,
@@ -510,18 +512,43 @@ def load_entries(
     *,
     expected_scope: MemoryScope | None = None,
     expected_project: str | None = None,
+    workspace_pin: PinnedRoot | None = None,
 ) -> tuple[tuple[MemoryEntry, ...], tuple[str, ...]]:
     """Read all valid record files in one directory; return ``(entries, warnings)``."""
-    try:
-        confined_root = _confined_root_for(directory, expected_project)
-    except ValueError as exc:
-        return (), (f"memories: {exc}; skipped",)
+    active_pin = workspace_pin if expected_project is not None else None
+    if active_pin is not None:
+        _verify_workspace_pin(active_pin)
+        if (
+            resolve_confined_dir(
+                active_pin.path,
+                PROJECT_MEMORIES_PATH,
+                allow_internal_symlinks=False,
+            )
+            is None
+        ):
+            _verify_workspace_pin(active_pin)
+            return (), (
+                f"memories: project memory directory must not contain symlinks "
+                f"or escape workspace: {directory}; skipped",
+            )
+        confined_root: Path | PinnedRoot = active_pin
+    else:
+        try:
+            confined_root = _confined_root_for(directory, expected_project)
+        except ValueError as exc:
+            return (), (f"memories: {exc}; skipped",)
     if not directory.exists():
+        if active_pin is not None:
+            _verify_workspace_pin(active_pin)
         return (), ()
     try:
         raw_paths = sorted(directory.iterdir())
     except OSError as exc:
+        if active_pin is not None:
+            _verify_workspace_pin(active_pin)
         return (), (f"memories: could not read directory: {exc}",)
+    if active_pin is not None:
+        _verify_workspace_pin(active_pin)
 
     entries: list[MemoryEntry] = []
     warnings: list[str] = []
@@ -539,6 +566,8 @@ def load_entries(
             )
             loaded: object = json.loads(raw_bytes.decode("utf-8-sig"))
         except PermissionError as exc:
+            if active_pin is not None:
+                _verify_workspace_pin(active_pin)
             warnings.append(f"memories/{path.name}: {exc}; skipped")
             continue
         except (OSError, UnicodeError, ValueError):
@@ -564,12 +593,39 @@ def load_entries(
     return tuple(entries), tuple(warnings)
 
 
-def write_entry(directory: Path, entry: MemoryEntry) -> None:
+def _verify_workspace_pin(workspace_pin: PinnedRoot | None) -> None:
+    if workspace_pin is None:
+        return
+    try:
+        verify_pinned_root(workspace_pin)
+    except PermissionError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def _project_key_with_pin(project: str | Path, workspace_pin: PinnedRoot | None) -> str:
+    if workspace_pin is not None:
+        _verify_workspace_pin(workspace_pin)
+        if Path(project) == workspace_pin.path:
+            return str(workspace_pin.path)
+    return normalize_project(project)
+
+
+def write_entry(
+    directory: Path,
+    entry: MemoryEntry,
+    *,
+    root_pin: PinnedRoot | None = None,
+) -> None:
     """Atomically write one validated record."""
     if not is_valid_memory_id(entry.id):
         raise ValueError(f"invalid memory id: {entry.id!r}")
     workspace = entry.project if entry.scope is MemoryScope.PROJECT else None
-    confined_root = _confined_root_for(directory, workspace)
+    effective_pin = root_pin if entry.scope is MemoryScope.PROJECT else None
+    if effective_pin is not None:
+        _verify_workspace_pin(effective_pin)
+        confined_root: Path | PinnedRoot = effective_pin
+    else:
+        confined_root = _confined_root_for(directory, workspace)
     if workspace is None:
         directory.mkdir(parents=True, exist_ok=True)
     target = directory / f"{entry.id}.json"
@@ -590,17 +646,26 @@ def delete_entry(
     memory_id: str,
     *,
     workspace: str | Path | None = None,
+    root_pin: PinnedRoot | None = None,
 ) -> None:
     """Remove one record file; a missing file is already deleted."""
     if not is_valid_memory_id(memory_id):
         raise ValueError(f"invalid memory id: {memory_id!r}")
-    confined_root = _confined_root_for(directory, workspace)
-    if not directory.exists():
-        return
+    effective_pin = root_pin if workspace is not None else None
+    if effective_pin is not None:
+        _verify_workspace_pin(effective_pin)
+        confined_root: Path | PinnedRoot = effective_pin
+    else:
+        confined_root = _confined_root_for(directory, workspace)
+        if not directory.exists():
+            return
     target = directory / f"{memory_id}.json"
     try:
         with confined_target(
-            confined_root, target, allow_internal_symlinks=False, create_parents=False
+            confined_root,
+            target,
+            allow_internal_symlinks=False,
+            create_parents=False,
         ) as slot:
             slot.ensure_not_symlink()
             if slot.dir_fd is not None:
@@ -702,6 +767,7 @@ def _load_combined(
     *,
     workspace: str | Path | None = None,
     workspaces: Iterable[str | Path] = (),
+    workspace_pin: PinnedRoot | None = None,
 ) -> tuple[dict[str, MemoryEntry], dict[str, Path], tuple[str, ...]]:
     """Load user memories plus any requested project ``.on-harness/memories`` dirs.
 
@@ -712,12 +778,35 @@ def _load_combined(
     dir_map: dict[str, Path] = {}
     warnings: list[str] = []
 
-    for project_key in _unique_project_keys(workspace, workspaces):
-        proj_dir = project_memories_dir(project_key)
+    if workspace_pin is not None:
+        _verify_workspace_pin(workspace_pin)
+    if (
+        workspace_pin is not None
+        and workspace is not None
+        and Path(workspace) == workspace_pin.path
+    ):
+        pin_key = str(workspace_pin.path)
+        extra_keys = _unique_project_keys(None, workspaces)
+        project_keys = (pin_key, *(key for key in extra_keys if key != pin_key))
+    else:
+        project_keys = _unique_project_keys(workspace, workspaces)
+
+    for project_key in project_keys:
+        active_pin = (
+            workspace_pin
+            if workspace_pin is not None and project_key == str(workspace_pin.path)
+            else None
+        )
+        proj_dir = (
+            active_pin.path / PROJECT_MEMORIES_PATH
+            if active_pin is not None
+            else project_memories_dir(project_key)
+        )
         found, proj_warnings = load_entries(
             proj_dir,
             expected_scope=MemoryScope.PROJECT,
             expected_project=project_key,
+            workspace_pin=active_pin,
         )
         warnings.extend(proj_warnings)
         for entry in found:
@@ -860,6 +949,7 @@ def _commit_new(
     pinned: bool,
     source: MemorySource,
     source_session_id: str,
+    root_pin: PinnedRoot | None = None,
 ) -> MemoryEntry:
     if len(entries_map) >= MEMORY_ENTRIES_MAX:
         raise ValueError(
@@ -880,7 +970,7 @@ def _commit_new(
         created_at=now,
         updated_at=now,
     )
-    write_entry(directory, entry)
+    write_entry(directory, entry, root_pin=root_pin)
     entries_map[entry.id] = entry
     return entry
 
@@ -893,6 +983,7 @@ def _update(
     allowed_fields: frozenset[str],
     *,
     access_project: str | None,
+    root_pin: PinnedRoot | None = None,
 ) -> tuple[MemoryEntry, bool]:
     _reject_unsupported_fields(spec, allowed_fields)
     if not spec:
@@ -929,7 +1020,7 @@ def _update(
         pinned=pinned,
         updated_at=max(time.time(), existing.updated_at),
     )
-    write_entry(directory, updated)
+    write_entry(directory, updated, root_pin=root_pin)
     entries_map[updated.id] = updated
     return updated, True
 
@@ -940,10 +1031,11 @@ def _delete(
     memory_id: object,
     *,
     access_project: str | None,
+    root_pin: PinnedRoot | None = None,
 ) -> MemoryEntry:
     existing = _require_visible(entries_map, memory_id, access_project)
     workspace = existing.project if existing.scope is MemoryScope.PROJECT else None
-    delete_entry(directory, existing.id, workspace=workspace)
+    delete_entry(directory, existing.id, workspace=workspace, root_pin=root_pin)
     del entries_map[existing.id]
     return existing
 
@@ -1047,12 +1139,14 @@ def create_agent(
     session_id: str,
     project: str | Path,
     spec: Mapping[str, object],
+    *,
+    workspace_pin: PinnedRoot | None = None,
 ) -> tuple[MemoryEntry, bool]:
     """Create an agent memory; exact duplicates return the existing entry."""
     if not isinstance(session_id, str) or not session_id.strip():
         raise ValueError("session_id must be a non-empty string")
     user_dir = Path(directory)
-    project_key = normalize_project(project)
+    project_key = _project_key_with_pin(project, workspace_pin)
     _reject_unsupported_fields(spec, _AGENT_CREATE_FIELDS)
     content = _required_content(spec)
     if "scope" not in spec:
@@ -1061,9 +1155,19 @@ def create_agent(
     entry_project = project_key if scope is MemoryScope.PROJECT else ""
     kind = parse_kind(spec.get("kind", MemoryKind.FACT.value))
     tags = normalize_tags(spec.get("tags", ()))
-    target_dir = resolve_memory_dir(user_dir, scope, entry_project)
+    target_dir = (
+        workspace_pin.path / PROJECT_MEMORIES_PATH
+        if scope is MemoryScope.PROJECT
+        and workspace_pin is not None
+        and entry_project == str(workspace_pin.path)
+        else resolve_memory_dir(user_dir, scope, entry_project)
+    )
     with _MEMORY_MUTATION_LOCK:
-        entries_map, _dirs, _warnings = _load_combined(user_dir, workspace=project_key)
+        entries_map, _dirs, _warnings = _load_combined(
+            user_dir,
+            workspace=project_key,
+            workspace_pin=workspace_pin,
+        )
         duplicate = _duplicate(entries_map, content, scope, entry_project)
         if duplicate is not None:
             return duplicate, False
@@ -1078,6 +1182,7 @@ def create_agent(
             pinned=False,
             source=MemorySource.AGENT,
             source_session_id=session_id,
+            root_pin=workspace_pin,
         )
     _notify_change(target_dir, user_dir)
     return entry, True
@@ -1088,12 +1193,18 @@ def update_agent(
     memory_id: str,
     spec: Mapping[str, object],
     project: str | Path,
+    *,
+    workspace_pin: PinnedRoot | None = None,
 ) -> MemoryEntry:
     """Update one memory visible to ``project``; hidden entries look unknown."""
     user_dir = Path(directory)
-    project_key = normalize_project(project)
+    project_key = _project_key_with_pin(project, workspace_pin)
     with _MEMORY_MUTATION_LOCK:
-        entries_map, dir_map, _warnings = _load_combined(user_dir, workspace=project_key)
+        entries_map, dir_map, _warnings = _load_combined(
+            user_dir,
+            workspace=project_key,
+            workspace_pin=workspace_pin,
+        )
         existing = _require_visible(entries_map, memory_id, project_key)
         target_dir = dir_map[existing.id]
         updated, changed = _update(
@@ -1103,6 +1214,7 @@ def update_agent(
             spec,
             _AGENT_UPDATE_FIELDS,
             access_project=project_key,
+            root_pin=workspace_pin,
         )
     if changed:
         _notify_change(target_dir, user_dir)
@@ -1113,12 +1225,18 @@ def delete_agent(
     directory: Path,
     memory_id: str,
     project: str | Path,
+    *,
+    workspace_pin: PinnedRoot | None = None,
 ) -> MemoryEntry:
     """Delete one memory visible to ``project``."""
     user_dir = Path(directory)
-    project_key = normalize_project(project)
+    project_key = _project_key_with_pin(project, workspace_pin)
     with _MEMORY_MUTATION_LOCK:
-        entries_map, dir_map, _warnings = _load_combined(user_dir, workspace=project_key)
+        entries_map, dir_map, _warnings = _load_combined(
+            user_dir,
+            workspace=project_key,
+            workspace_pin=workspace_pin,
+        )
         existing = _require_visible(entries_map, memory_id, project_key)
         target_dir = dir_map[existing.id]
         deleted = _delete(
@@ -1126,6 +1244,7 @@ def delete_agent(
             entries_map,
             memory_id,
             access_project=project_key,
+            root_pin=workspace_pin,
         )
     _notify_change(target_dir, user_dir)
     return deleted
