@@ -24,6 +24,7 @@ from ..state.types import (
     ToolMessage,
     UserMessage,
 )
+from .prompt_framing import render_untrusted_block
 
 # ===========================================================================
 # Messages data
@@ -173,7 +174,7 @@ def tool_result_message(
 def agent_status_message(body: str) -> UserMessage:
     return {
         "role": "user",
-        "content": f"{AGENT_STATUS_HEADER}\n{body}\n{AGENT_STATUS_FOOTER}",
+        "content": render_untrusted_block("agent status", body),
     }
 
 
